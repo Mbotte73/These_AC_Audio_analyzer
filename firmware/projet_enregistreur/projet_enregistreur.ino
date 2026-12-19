@@ -144,6 +144,15 @@ double   sommeCarresVoie[NB_VOIES] = {0, 0, 0, 0};   // pour le calcul RMS (effi
 uint32_t nbEchantillonsAccumules = 0;
 char     nomFichierActuel[24] = "";
 
+// Heure RTC lue juste avant le demarrage des files audio (premier
+// echantillon a moins d'un bloc pres, a la seconde pres a cause de la
+// resolution de l'horloge). Ecrite dans le TXT comme "Date et heure de
+// debut" : l'heure lue a l'arret (ecriture du TXT) est celle de la FIN,
+// et la deduire du debut par soustraction de la duree n'est exact qu'a
+// quelques secondes pres.
+time_t   heureDebutEnregistrement = 0;
+bool     heureDebutFiable         = false;
+
 // confirmation visuelle apres fermeture d'un fichier
 bool     confirmationEnCours = false;
 uint32_t debutConfirmation   = 0;
@@ -225,6 +234,19 @@ bool construireNomEnregistrement(char *nom, int taille) {
 }
 
 // ================================================== fichier de metadonnees
+// Ecrit "AAAA-MM-JJ HH:MM:SS" (heure de l'horloge RTC, sans fuseau) ou la
+// mention explicite d'une horloge non synchronisee.
+void ecrireHorodatage(File &f, time_t t, bool fiable) {
+  if (fiable) {
+    char horodatage[20];
+    snprintf(horodatage, sizeof(horodatage), "%04d-%02d-%02d %02d:%02d:%02d",
+             year(t), month(t), day(t), hour(t), minute(t), second(t));
+    f.println(horodatage);
+  } else {
+    f.println("NON DISPONIBLE, horloge non synchronisee");
+  }
+}
+
 void ecrireMetadonnees(const char *nomWav, uint32_t dureeMs) {
   char nomTxt[24];
   strcpy(nomTxt, nomWav);
@@ -236,15 +258,13 @@ void ecrireMetadonnees(const char *nomWav, uint32_t dureeMs) {
 
   f.println("Fichier audio associe : "); f.println(nomWav);
 
-  f.print("Date et heure : ");
-  if (horlogeFiable()) {
-    char horodatage[20];
-    snprintf(horodatage, sizeof(horodatage), "%04d-%02d-%02d %02d:%02d:%02d",
-             year(), month(), day(), hour(), minute(), second());
-    f.println(horodatage);
-  } else {
-    f.println("NON DISPONIBLE, horloge non synchronisee");
-  }
+  // Deux lignes distinctes : debut (memorise au demarrage) et fin (heure
+  // courante, a l'arret). Les anciens fichiers n'avaient qu'une ligne
+  // "Date et heure :", qui etait en realite l'heure de FIN.
+  f.print("Date et heure de debut : ");
+  ecrireHorodatage(f, heureDebutEnregistrement, heureDebutFiable);
+  f.print("Date et heure de fin : ");
+  ecrireHorodatage(f, now(), horlogeFiable());
   f.print("Frequence d'echantillonnage (Hz) : "); f.println(FE);
   f.print("Nombre de voies : ");             f.println(NB_VOIES);
   f.print("Resolution (bits) : ");           f.println(NB_BITS);
@@ -296,6 +316,8 @@ void demarrerEnregistrement() {
   for (int i = 0; i < NB_VOIES; i++) { creteVoie[i] = 0; sommeCarresVoie[i] = 0; }
   dernierFlushEntete = millis();
 
+  heureDebutEnregistrement = now();
+  heureDebutFiable         = horlogeFiable();
   q0.begin(); q1.begin(); q2.begin(); q3.begin();
   enregistre = true;
 

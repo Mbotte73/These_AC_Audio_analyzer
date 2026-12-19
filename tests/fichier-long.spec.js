@@ -75,7 +75,7 @@ test("fichier de 10 minutes : chargement et analyse sans blocage, niveaux et spe
   // niveaux globaux identique au tableau de synthese.
   await page.locator('#tabsNav button[data-onglet="comparaison"]').click();
   await expect(page.locator("#tableau-niveaux-comparaison tbody tr")).toHaveCount(4, { timeout: 120_000 });
-  const synthese = await page.locator("#zoneResultats > .panel table tbody tr").evaluateAll(trs =>
+  const synthese = await page.locator("#panelSynthese table tbody tr").evaluateAll(trs =>
     trs.map(tr => Array.from(tr.querySelectorAll("td")).slice(1, 6).map(td => td.textContent.trim())));
   const comparaison = await page.locator("#tableau-niveaux-comparaison tbody tr").evaluateAll(trs =>
     trs.map(tr => Array.from(tr.querySelectorAll("td")).slice(1, 6).map(td => td.textContent.trim())));

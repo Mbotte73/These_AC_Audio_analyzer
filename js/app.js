@@ -11,7 +11,7 @@
 // Numero de version affiche en pied de page (pas d'etape de build dans cet
 // outil : a incrementer ICI a la main a chaque evolution notable, avec la
 // date du jour). Seule constante a modifier pour changer l'indicateur.
-const VERSION_OUTIL = "v1.10 — 19 oct. 2026";
+const VERSION_OUTIL = "v1.11 — 10 déc. 2026";
 document.getElementById("pieDeVersion").textContent = VERSION_OUTIL;
 
 function nomVoie(i) { return `Voie ${i+1}`; }
@@ -417,6 +417,11 @@ async function demarrerAnalyse() {
         leqA: leq(sigA, pref), leqC: leq(sigC, pref), leqZ: leq(pressionHp, pref),
         lafmax: lmaxFast(sigA, wavData.fs, pref), lcpeak: lpeak(sigC, pref),
         temporel: niveauTemporel(sigA, wavData.fs, pref, 1.0),
+        // LZeq 1 s (passe-haut 20 Hz) : enveloppe utilisee par le recalage
+        // par correlation de l'onglet Trajet (v1.11), plus nette que le LAeq
+        // 1 s car dominee par les basses frequences liees au roulage.
+        temporelZ: niveauTemporel(pressionHp, wavData.fs, pref, 1.0),
+        qualite: controleQualiteVoie(wavData.canaux[v]),
       };
     }
 
@@ -507,6 +512,7 @@ function construireInterface() {
   const zone = document.getElementById("zoneResultats");
   zone.innerHTML = "";
   zone.appendChild(construirePanelSynthese());
+  zone.appendChild(construirePanelQualite());
 
   const nav = document.createElement("div");
   nav.className = "tabs no-print";
@@ -952,6 +958,7 @@ function construirePanelSynthese() {
   const uneCalibree = resultatsBase.some(r=>r.calibre);
   const panel = document.createElement("div");
   panel.className = "panel";
+  panel.id = "panelSynthese";
   panel.innerHTML = `<h2>Synthèse — ${wavData.nomFichier}</h2>` +
     (uneCalibree ? "" : `<div class="avertissement">Étalonnage non renseigné pour au moins une voie : les niveaux affichés sont en dBFS relatif, pas en dB SPL absolu.</div>`) +
     `<table><thead><tr><th>Voie</th><th>OASPL (${unite})</th><th>LAeq (${unite})</th><th>LCeq (${unite})</th><th>LCpeak (${unite})</th><th>LAFmax (${unite})</th><th>État</th></tr></thead><tbody>` +
@@ -978,6 +985,46 @@ function construirePanelSynthese() {
     document.getElementById("btnPdf").addEventListener("click", ()=>{ preparerVueImpression(); window.print(); });
   });
   return panel;
+}
+
+/* ------------------------------------------------- controle qualite (v1.11) */
+// Calcule une fois par analyse (cache sur wavData) : les discontinuites aux
+// frontieres de blocs portent sur toutes les voies du fichier a la fois.
+function discontinuitesWav() {
+  if (!wavData._discontinuites) wavData._discontinuites = discontinuitesBlocs(wavData.canaux, 128, 12);
+  return wavData._discontinuites;
+}
+
+function construirePanelQualite() {
+  const panel = document.createElement("div");
+  panel.className = "panel";
+  panel.id = "panelQualite";
+  const disc = discontinuitesWav();
+  const fmt = (v, d) => isFinite(v) ? v.toFixed(d).replace(".", ",") : "—";
+  const lignes = voiesAnalysees().map(v => {
+    const q = resultatsBase[v].qualite;
+    const alerte = q.nPleineEchelle > 0 || q.plusLongPalier > 0.1 * wavData.fs || !isFinite(q.rmsDbfs) || q.rmsDbfs < -90;
+    return `<tr${alerte ? ' class="qualite-alerte"' : ""}><td>${nomVoie(v)}</td><td>${q.nPleineEchelle}</td><td>${fmt(q.creteDbfs, 1)}</td>` +
+      `<td>${fmt(q.margeDb, 1)}</td><td>${fmt(q.rmsDbfs, 1)}</td><td>${fmt(q.composanteContinueLsb, 1)}</td><td>${q.plusLongPalier}</td></tr>`;
+  }).join("");
+  const nDisc = disc.positions.length;
+  const listeDisc = disc.positions.slice(0, 12).map(i => formatMinSecVolPrecis(i / wavData.fs)).join(", ") + (nDisc > 12 ? "…" : "");
+  panel.innerHTML = `<h2>Contrôle de la qualité du signal</h2>
+    <table><thead><tr><th>Voie</th><th>Échantillons à pleine échelle</th><th>Crête (dBFS)</th><th>Marge (dB)</th>
+    <th>RMS (dBFS)</th><th>Composante continue (LSB)</th><th>Plus long palier (éch.)</th></tr></thead><tbody>${lignes}</tbody></table>
+    <p class="${nDisc ? "avertissement" : "note"}" id="qualiteDiscontinuites" style="margin-top:.6rem;">
+      ${nDisc
+        ? `${nDisc} discontinuité${nDisc > 1 ? "s" : ""} simultanée${nDisc > 1 ? "s" : ""} sur ${disc.minVoies} voies ou plus, exactement à une frontière de bloc audio (${disc.taille} échantillons) : ${listeDisc}. Signature probable de blocs perdus par l'enregistreur (le temps du WAV y saute). Témoin au milieu des blocs : ${disc.temoin}.`
+        : `Aucune discontinuité simultanée aux frontières de blocs audio (${disc.taille} échantillons) : pas de bloc perdu détecté. Témoin au milieu des blocs : ${disc.temoin}.`}
+    </p>`;
+  return panel;
+}
+
+// m:ss,cc pour situer un evenement au centieme de seconde (deux blocs perdus
+// peuvent n'etre separes que de quelques dizaines de millisecondes).
+function formatMinSecVolPrecis(s) {
+  const m = Math.floor(s / 60);
+  return `${m}:${(s - 60 * m).toFixed(2).padStart(5, "0").replace(".", ",")}`;
 }
 
 function telechargerCsv() {

@@ -62,7 +62,7 @@ test.describe("sélection des voies à analyser (point B)", () => {
     });
     expect(indicesAnalyses).toEqual([0, 1, 3]);
 
-    const lignes = await page.locator("#zoneResultats table tbody tr").count();
+    const lignes = await page.locator("#panelSynthese table tbody tr").count();
     expect(lignes).toBe(3);
   });
 

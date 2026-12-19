@@ -2,3 +2,7 @@ node_modules/
 test-results/
 playwright-report/
 package-lock.json
+
+# Donnees de mesure et resultats de depouillement (plusieurs Go, jamais versionnes)
+Data/
+analyse/

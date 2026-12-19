@@ -76,14 +76,69 @@ let volLegendeCouleurTrace = null;    // { min, titre, max }
 let volAvertissementsNiveauxCache = null;
 
 /* ------------------------------------------------------------- horodatage */
-// Le fichier .TXT ecrit par le firmware Teensy contient "Date et heure :
-// AAAA-MM-JJ HH:MM:SS" quand l'horloge RTC etait synchronisee (ou la
-// mention explicite "NON DISPONIBLE" sinon, cf. projet_enregistreur.ino).
-function extraireHorodatageTxt(texte) {
-  if (!texte) return null;
-  const m = /Date et heure\s*:\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(texte);
+// Le fichier .TXT ecrit par le firmware Teensy (cf. projet_enregistreur.ino)
+// est ecrit A L'ARRET de l'enregistrement. Deux formats :
+//  - depuis la v1.11 du firmware : "Date et heure de debut : AAAA-MM-JJ
+//    HH:MM:SS" (heure RTC memorisee au demarrage) et "Date et heure de fin :
+//    ..." ;
+//  - avant : une seule ligne "Date et heure : ...", qui est l'heure de FIN
+//    (lue a l'ecriture du TXT), et non celle du debut comme le supposait
+//    l'analyseur jusqu'a la v1.10. Le debut s'en deduit en retirant "Duree
+//    (ms)", a quelques secondes pres (resolution d'une seconde de la RTC aux
+//    deux bouts, delai de fermeture du fichier, blocs audio perdus non
+//    comptes) : l'ecart avec l'heure portee par le nom du fichier (HHMMSS,
+//    lue a la creation du fichier) est donne a titre de controle.
+// "NON DISPONIBLE" (horloge non synchronisee) : aucun horodatage.
+// Les heures sont celles de la RTC, sans fuseau : interpretees ici dans le
+// fuseau du navigateur, comme l'heure systeme des telephones.
+const HORODATAGE_TXT_RE = "(\\d{4})-(\\d{2})-(\\d{2})[ T](\\d{2}):(\\d{2}):(\\d{2})";
+function dateTxt(texte, prefixe) {
+  const m = new RegExp(prefixe + "\\s*:\\s*" + HORODATAGE_TXT_RE).exec(texte);
   if (!m) return null;
   return new Date(Number(m[1]), Number(m[2])-1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+}
+
+// Renvoie { debut, fin, methode, incertitudeS, debutNomFichier, ecartNomFichierS }
+// ou null. methode : "debut" (ligne de debut, nouveaux fichiers) ou
+// "fin-moins-duree" (anciens fichiers). incertitudeS : 1 s pour la ligne de
+// debut (resolution de la RTC) ; null pour l'estimation (quelques secondes,
+// non bornee : voir ecartNomFichierS).
+function extraireInfoHorodatageTxt(texte) {
+  if (!texte) return null;
+  const debutLu = dateTxt(texte, "Date et heure de d[eé]but");
+  const fin = dateTxt(texte, "Date et heure de fin") || dateTxt(texte, "Date et heure");
+  const mDuree = /Duree \(ms\)\s*:\s*(\d+)/.exec(texte);
+  const dureeS = mDuree ? Number(mDuree[1]) / 1000 : null;
+  // Nom du fichier : DOSSIER AAAAMMJJ / HHMMSS[_n].WAV, heure de creation.
+  const mNom = /(\d{4})(\d{2})(\d{2})\/(\d{2})(\d{2})(\d{2})(?:_\d+)?\.WAV/i.exec(texte);
+  const debutNomFichier = mNom
+    ? new Date(Number(mNom[1]), Number(mNom[2])-1, Number(mNom[3]), Number(mNom[4]), Number(mNom[5]), Number(mNom[6]))
+    : null;
+  let debut, methode, incertitudeS;
+  if (debutLu) { debut = debutLu; methode = "debut"; incertitudeS = 1; }
+  else if (fin && dureeS !== null) { debut = new Date(fin.getTime() - dureeS * 1000); methode = "fin-moins-duree"; incertitudeS = null; }
+  else return null;
+  const ecartNomFichierS = debutNomFichier ? (debut.getTime() - debutNomFichier.getTime()) / 1000 : null;
+  return { debut, fin, methode, incertitudeS, debutNomFichier, ecartNomFichierS };
+}
+
+// Heure de DEBUT du WAV (Date) ou null : seule valeur utile au recalage.
+function extraireHorodatageTxt(texte) {
+  const info = extraireInfoHorodatageTxt(texte);
+  return info ? info.debut : null;
+}
+
+// Note affichee sous le titre quand l'heure de debut n'est qu'estimee.
+function noteHorodatageTxt(info) {
+  if (!info || info.methode !== "fin-moins-duree") return null;
+  let t = "Heure de début estimée : le fichier .TXT (ancien format du firmware) ne donne que l'heure de fin ; "
+        + "début = fin − durée, à quelques secondes près.";
+  if (info.ecartNomFichierS !== null) {
+    const e = info.ecartNomFichierS;
+    t += ` Écart avec l'heure du nom de fichier (${pad2(info.debutNomFichier.getHours())}:${pad2(info.debutNomFichier.getMinutes())}:${pad2(info.debutNomFichier.getSeconds())}) : `
+       + `${e >= 0 ? "+" : "−"}${Math.abs(e).toFixed(1).replace(".", ",")} s.`;
+  }
+  return t;
 }
 
 function pad2(n) { return String(n).padStart(2, "0"); }
@@ -126,12 +181,20 @@ function rendreOngletVol(conteneur) {
   volAvertissementsNiveauxCache = calculerAvertissementsNiveaux(niveauxRapidesParVoie());
   conteneur.appendChild(creerTitreImpression(volMode().nom));
 
-  const horodatage = extraireHorodatageTxt(txtTexte);
+  const infoHorodatage = extraireInfoHorodatageTxt(txtTexte);
+  const horodatage = infoHorodatage ? infoHorodatage.debut : null;
   const titre = document.createElement("h3");
   titre.textContent = horodatage
     ? `${volMode().nom} du ${formatDateVolFr(horodatage)}`
     : `${volMode().nom} : horodatage du WAV indisponible (fichier .TXT absent, ou horloge RTC du Teensy non synchronisee lors de l'enregistrement)`;
   conteneur.appendChild(titre);
+  const texteNote = noteHorodatageTxt(infoHorodatage);
+  if (texteNote) {
+    const note = document.createElement("p");
+    note.className = "note vol-note-horodatage";
+    note.textContent = texteNote;
+    conteneur.appendChild(note);
+  }
 
   conteneur.appendChild(creerSelecteurModeVol());
 
@@ -417,10 +480,11 @@ function creerZoneDepotVol() {
   wrap.appendChild(creerBlocDepotVol({
     titre: "Export GPS phyphox (position + altitude), téléphone maître",
     onFichier: async (f) => {
-      const donnees = parserGpsPhyphox(await f.text());
+      const donnees = await lireFichierPhyphox(f, parserGpsPhyphox);
       donnees.nomFichier = f.name;
       volGps = donnees;
-      appliquerRecalageAutomatique(donnees.instantAbsoluDebut, (dec) => { volDecalages.gps = dec; });
+      return infoChargementPhyphox(donnees,
+        appliquerRecalageAutomatique(donnees.instantAbsoluDebut, (dec) => { volDecalages.gps = dec; }, donnees));
     },
     decalageValeur: () => volDecalages.gps,
     decalageSet: (v) => { volDecalages.gps = v; },
@@ -434,13 +498,20 @@ function creerZoneDepotVol() {
     wrap.appendChild(creerBlocDepotVol({
       titre: `Export accéléromètre phyphox (Accélération linéaire), téléphone esclave ${i+1}`,
       onFichier: async (f) => {
-        const donnees = parserAccelPhyphox(await f.text());
+        const donnees = await lireFichierPhyphox(f, parserAccelPhyphox);
         donnees.nomFichier = f.name;
         volAccel[i] = donnees;
-        appliquerRecalageAutomatique(donnees.instantAbsoluDebut, (dec) => { volDecalages.accel[i] = dec; });
+        return infoChargementPhyphox(donnees,
+          appliquerRecalageAutomatique(donnees.instantAbsoluDebut, (dec) => { volDecalages.accel[i] = dec; }, donnees));
       },
       decalageValeur: () => volDecalages.accel[i] || 0,
       decalageSet: (v) => { volDecalages.accel[i] = v; },
+      recaler: () => {
+        if (!volAccel[i]) return { erreur: "déposez d'abord un export" };
+        const res = recalerParCorrelation(volAccel[i]);
+        if (!res.erreur) volDecalages.accel[i] = Math.round(res.decalageS * 10) / 10;
+        return res;
+      },
     }));
   }
 
@@ -466,11 +537,145 @@ function creerZoneDepotVol() {
 // l'ancien acces par cle fixe (volDecalages.gps / volDecalages.accel0 /
 // volDecalages.accel1) a n'importe quel emplacement du nouveau tableau
 // volDecalages.accel.
-function appliquerRecalageAutomatique(instantAbsoluFichier, setDecalage) {
+//
+// Garde-fou (v1.11) : les horloges du Teensy et des telephones ne sont pas
+// toujours a l'heure (premiere campagne ambulance : un telephone date de
+// 2022, et le Teensy en avance d'environ une heure sur les telephones). Un
+// decalage qui ne laisse AUCUN recouvrement entre le fichier et le WAV n'est
+// pas applique : il est renvoye pour etre signale, et le decalage reste a
+// regler a la main (ou par correlation, cf. outils/depouillement).
+// Renvoie { applique, decalageS } ou null si aucun horodatage n'est disponible.
+function appliquerRecalageAutomatique(instantAbsoluFichier, setDecalage, donnees) {
   const instantAbsoluWav = extraireHorodatageTxt(txtTexte);
-  if (instantAbsoluWav && instantAbsoluFichier) {
-    setDecalage((instantAbsoluFichier.getTime() - instantAbsoluWav.getTime()) / 1000);
+  if (!instantAbsoluWav || !instantAbsoluFichier) return null;
+  const decalageS = (instantAbsoluFichier.getTime() - instantAbsoluWav.getTime()) / 1000;
+  const temps = donnees && donnees.temps;
+  const dureeWav = wavData ? wavData.dureeS : Infinity;
+  const recouvre = !temps || !temps.length
+    || (temps[0] + decalageS < dureeWav && temps[temps.length - 1] + decalageS > 0);
+  if (recouvre) setDecalage(decalageS);
+  return { applique: recouvre, decalageS };
+}
+
+/* ------------------------------------------- recalage par correlation (v1.11)
+   Quand les horloges ne concordent pas (premiere campagne ambulance : Teensy
+   en avance d'environ une heure, un telephone date de 2022), le decalage se
+   retrouve en correlant deux enveloppes a 1 s :
+     - son : LZeq 1 s (passe-haut 20 Hz), moyenne energetique des voies
+       analysees : domine par les basses frequences du roulage ;
+     - telephone : energie de l'acceleration par seconde (variance de chaque
+       axe dans la seconde, sommee sur les axes), en dB.
+   Tendance lente retiree (mediane glissante de 31 s) pour garder les
+   evenements (cahots, freinages, arrets). Coefficient de Pearson calcule sur
+   les seules secondes valides des deux series (trous et pauses exclus), pour
+   chaque decalage entier, puis pic affine par interpolation parabolique.
+   Valide sur la campagne ambulance contre une correlation a 0,1 s en Python
+   (outils/depouillement) : ecart < 0,1 s. Precision visee : environ 1 s. */
+const VOL_CORR_DEMI_FENETRE = 15;     // mediane glissante sur 31 s
+const VOL_CORR_EXCLUSION_S = 5;      // second pic cherche hors de +/- 5 s
+
+function volEnveloppeSonZ() {
+  const voies = voiesAnalysees().filter(v => resultatsBase[v] && resultatsBase[v].temporelZ);
+  if (!voies.length) return null;
+  const n = Math.min(...voies.map(v => resultatsBase[v].temporelZ.niveaux.length));
+  const env = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0, c = 0;
+    for (const v of voies) { const L = resultatsBase[v].temporelZ.niveaux[i]; if (isFinite(L)) { s += Math.pow(10, L / 10); c++; } }
+    env[i] = c ? 10 * Math.log10(s / c) : NaN;
   }
+  return env;   // indice i : seconde [i, i+1) du WAV
+}
+
+function volEnergieAccelParSeconde(acc) {
+  const t = acc.temps, N = t.length;
+  const axes = acc.axes || [acc.magnitude];
+  const t0 = Math.floor(t[0]);
+  const n = Math.floor(t[N - 1]) - t0 + 1;
+  const cpt = new Float64Array(n), s1 = axes.map(() => new Float64Array(n)), s2 = axes.map(() => new Float64Array(n));
+  for (let i = 0; i < N; i++) {
+    const k = Math.floor(t[i]) - t0;
+    cpt[k]++;
+    for (let a = 0; a < axes.length; a++) { const x = axes[a][i]; s1[a][k] += x; s2[a][k] += x * x; }
+  }
+  const fs = patFsMedian(t);
+  const env = new Float64Array(n);
+  for (let k = 0; k < n; k++) {
+    if (cpt[k] < 0.5 * fs) { env[k] = NaN; continue; }
+    let v = 0;
+    for (let a = 0; a < axes.length; a++) v += s2[a][k] / cpt[k] - Math.pow(s1[a][k] / cpt[k], 2);
+    env[k] = v > 0 ? 10 * Math.log10(v) : NaN;
+  }
+  return { env, t0 };  // indice k : seconde [t0 + k, t0 + k + 1) du telephone
+}
+
+function volRetirerTendance(env, demi) {
+  const out = new Float64Array(env.length);
+  for (let i = 0; i < env.length; i++) {
+    if (!isFinite(env[i])) { out[i] = NaN; continue; }
+    const f = [];
+    for (let k = Math.max(0, i - demi); k <= Math.min(env.length - 1, i + demi); k++) if (isFinite(env[k])) f.push(env[k]);
+    f.sort((x, y) => x - y);
+    out[i] = env[i] - f[f.length >> 1];
+  }
+  return out;
+}
+
+// r(lag) : Pearson entre a[i] et b[i - lag], points valides seulement.
+function volCorrelationMasquee(a, b, nMin) {
+  const lags = [], rs = [];
+  for (let lag = -(b.length - nMin); lag <= a.length - nMin; lag++) {
+    let n = 0, sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+    const i0 = Math.max(0, lag), i1 = Math.min(a.length, b.length + lag);
+    for (let i = i0; i < i1; i++) {
+      const x = a[i], y = b[i - lag];
+      if (!isFinite(x) || !isFinite(y)) continue;
+      n++; sa += x; sb += y; saa += x * x; sbb += y * y; sab += x * y;
+    }
+    lags.push(lag);
+    if (n < nMin) { rs.push(NaN); continue; }
+    const cov = sab - sa * sb / n, va = saa - sa * sa / n, vb = sbb - sb * sb / n;
+    rs.push(va > 0 && vb > 0 ? cov / Math.sqrt(va * vb) : NaN);
+  }
+  return { lags, rs };
+}
+
+// Renvoie { decalageS, r, rSecond, fiable } ou { erreur }.
+function recalerParCorrelation(acc) {
+  const son = volEnveloppeSonZ();
+  if (!son) return { erreur: "niveaux par seconde du WAV indisponibles" };
+  const a = volRetirerTendance(son, VOL_CORR_DEMI_FENETRE);
+  const { env, t0 } = volEnergieAccelParSeconde(acc);
+  const b = volRetirerTendance(env, VOL_CORR_DEMI_FENETRE);
+  const nMin = Math.max(60, Math.round(0.25 * Math.min(a.length, b.length)));
+  if (a.length < nMin || b.length < nMin) return { erreur: "enregistrements trop courts (au moins 60 s en commun nécessaires)" };
+  const { lags, rs } = volCorrelationMasquee(a, b, nMin);
+  let iMax = -1;
+  for (let i = 0; i < rs.length; i++) if (isFinite(rs[i]) && (iMax < 0 || rs[i] > rs[iMax])) iMax = i;
+  if (iMax < 0) return { erreur: "aucun recouvrement exploitable" };
+  let rSecond = -Infinity;
+  for (let i = 0; i < rs.length; i++) if (isFinite(rs[i]) && Math.abs(lags[i] - lags[iMax]) > VOL_CORR_EXCLUSION_S && rs[i] > rSecond) rSecond = rs[i];
+  let affinage = 0;
+  if (iMax > 0 && iMax < rs.length - 1 && isFinite(rs[iMax - 1]) && isFinite(rs[iMax + 1])) {
+    const d = rs[iMax - 1] - 2 * rs[iMax] + rs[iMax + 1];
+    if (d < 0) affinage = 0.5 * (rs[iMax - 1] - rs[iMax + 1]) / d;
+  }
+  const r = rs[iMax];
+  return { decalageS: lags[iMax] + affinage - t0, r, rSecond, fiable: r >= 0.3 && r - rSecond >= 0.1 };
+}
+
+// Texte affiche sous la zone de depot apres chargement : pauses reinserees
+// (export ZIP) et resultat du recalage automatique.
+function infoChargementPhyphox(donnees, recalage) {
+  const morceaux = [];
+  const fmt = (v) => v.toFixed(1).replace(".", ",");
+  if (donnees.pauses && donnees.pauses.length) {
+    morceaux.push(`${donnees.pauses.length} pause${donnees.pauses.length > 1 ? "s" : ""} réinsérée${donnees.pauses.length > 1 ? "s" : ""} (`
+      + donnees.pauses.map(p => `${fmt(p.dureeS)} s à ${formatMinSecVol(p.tReel / 60)}`).join(", ") + ")");
+  }
+  if (recalage && recalage.applique) morceaux.push(`recalage automatique : ${fmt(recalage.decalageS)} s`);
+  else if (recalage) morceaux.push(`horodatage incohérent avec le WAV (décalage calculé ${fmt(recalage.decalageS)} s, aucun recouvrement) : décalage non appliqué, à régler à la main`);
+  return morceaux.join(" ; ");
 }
 
 // Bloc de depot generique (GPS ou accelerometre) : decalageValeur/decalageSet
@@ -478,7 +683,7 @@ function appliquerRecalageAutomatique(instantAbsoluFichier, setDecalage) {
 // chaque accelerometre (volDecalages.accel[i]) partagent le meme composant
 // sans dupliquer sa logique — seul ce point est partage, le reste du
 // traitement du GPS (parsing, carte, export KML) reste inchange.
-function creerBlocDepotVol({ titre, onFichier, decalageValeur, decalageSet }) {
+function creerBlocDepotVol({ titre, onFichier, decalageValeur, decalageSet, recaler }) {
   const bloc = document.createElement("div");
   bloc.className = "vol-depot";
 
@@ -488,7 +693,7 @@ function creerBlocDepotVol({ titre, onFichier, decalageValeur, decalageSet }) {
   bloc.appendChild(label);
 
   const input = document.createElement("input");
-  input.type = "file"; input.accept = ".csv";
+  input.type = "file"; input.accept = ".csv,.zip";
   bloc.appendChild(input);
 
   const nomFichierDiv = document.createElement("div");
@@ -512,13 +717,35 @@ function creerBlocDepotVol({ titre, onFichier, decalageValeur, decalageSet }) {
   labelDecalage.appendChild(inputDecalage);
   bloc.appendChild(labelDecalage);
 
+  if (recaler) {
+    const btnCorr = document.createElement("button");
+    btnCorr.type = "button"; btnCorr.className = "secondaire vol-recaler-correlation";
+    btnCorr.style.marginLeft = ".6rem";
+    btnCorr.textContent = "Recaler par corrélation avec le son";
+    btnCorr.title = "Cherche le décalage qui aligne au mieux le niveau sonore par seconde (LZeq 1 s) et l'énergie d'accélération par seconde. À utiliser quand les horloges ne concordent pas.";
+    const resultatCorr = document.createElement("div");
+    resultatCorr.className = "note vol-resultat-correlation";
+    btnCorr.addEventListener("click", () => {
+      const res = recaler();
+      const fmt = (v, d) => v.toFixed(d).replace(".", ",");
+      if (res.erreur) { resultatCorr.textContent = "Recalage impossible : " + res.erreur + "."; return; }
+      inputDecalage.value = String(decalageValeur());
+      resultatCorr.textContent = `Décalage trouvé : ${fmt(res.decalageS, 1)} s (r = ${fmt(res.r, 2)} ; second pic hors ±${VOL_CORR_EXCLUSION_S} s : r = ${isFinite(res.rSecond) ? fmt(res.rSecond, 2) : "—"})`
+        + (res.fiable ? "." : ". Pic peu marqué : à vérifier sur les courbes avant de l'utiliser.");
+      resultatCorr.classList.toggle("avertissement", !res.fiable);
+      redessinerVol();
+    });
+    bloc.appendChild(btnCorr);
+    bloc.appendChild(resultatCorr);
+  }
+
   input.addEventListener("change", async () => {
     if (!input.files.length) return;
     erreurDiv.style.display = "none";
     try {
-      await onFichier(input.files[0]);
+      const info = await onFichier(input.files[0]);
       inputDecalage.value = String(decalageValeur());
-      nomFichierDiv.textContent = "Chargé : " + input.files[0].name;
+      nomFichierDiv.textContent = "Chargé : " + input.files[0].name + (info ? " — " + info : "");
       redessinerVol();
     } catch (err) {
       erreurDiv.style.display = "";

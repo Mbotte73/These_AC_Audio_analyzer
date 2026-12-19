@@ -118,10 +118,15 @@ function patNombreTrous(temps, fs) {
 }
 
 // Reechantillonnage lineaire sur une grille reguliere [t0, t1) au pas 1/fs,
-// en temps WAV (temps du telephone + decalage).
-function patReechantillonner(temps, valeurs, decalage, t0, t1, fs) {
+// en temps WAV (temps du telephone + decalage). v1.11 : NaN dans les trous
+// (intervalle entre deux echantillons > seuil de patNombreTrous, en
+// particulier les pauses phyphox reinserees depuis meta/time.csv) au lieu
+// d'une interpolation lineaire, qui inventait un signal plat et faussait
+// RMS, VDV et DSP. Les calculs ci-dessous ignorent ces NaN.
+function patReechantillonner(temps, valeurs, decalage, t0, t1, fs, fsCapteur) {
   const n = Math.max(0, Math.floor((t1 - t0) * fs));
   const out = new Float64Array(n);
+  const seuilTrou = Math.max(0.2, 10 / (fsCapteur || fs));
   let j = 0;
   const N = temps.length;
   for (let i = 0; i < n; i++) {
@@ -130,6 +135,7 @@ function patReechantillonner(temps, valeurs, decalage, t0, t1, fs) {
     if (j + 1 >= N) { out[i] = valeurs[N-1]; continue; }
     const ta = temps[j], tb = temps[j+1];
     if (t <= ta) { out[i] = valeurs[j]; continue; }
+    if (tb - ta > seuilTrou) { out[i] = NaN; continue; }
     const r = (t - ta) / (tb - ta);
     out[i] = valeurs[j] + r * (valeurs[j+1] - valeurs[j]);
   }
@@ -149,6 +155,7 @@ function patWelch(x, fs, nperseg) {
   for (let debut = 0; debut + nperseg <= x.length; debut += pas) {
     let m = 0;
     for (let i = 0; i < nperseg; i++) m += x[debut + i];
+    if (!isFinite(m)) continue;          // segment touchant un trou (v1.11)
     m /= nperseg;
     for (let i = 0; i < nperseg; i++) { re[i] = (x[debut + i] - m) * w[i]; im[i] = 0; }
     fft(re, im);
@@ -159,6 +166,7 @@ function patWelch(x, fs, nperseg) {
     }
     nSeg++;
   }
+  if (!nSeg) return null;
   for (let k = 0; k < nb; k++) psd[k] /= nSeg;
   const freqs = new Float64Array(nb);
   for (let k = 0; k < nb; k++) freqs[k] = k * fs / nperseg;
@@ -181,10 +189,10 @@ function patPonderer(x, fs, p) {
   const N = x.length;
   const M = patPow2Au(N + Math.ceil(20 * fs));
   const re = new Float64Array(M), im = new Float64Array(M);
-  let m = 0;
-  for (let i = 0; i < N; i++) m += x[i];
-  m /= N || 1;
-  for (let i = 0; i < N; i++) re[i] = x[i] - m;
+  let m = 0, nv = 0;
+  for (let i = 0; i < N; i++) if (isFinite(x[i])) { m += x[i]; nv++; }
+  m /= nv || 1;
+  for (let i = 0; i < N; i++) re[i] = isFinite(x[i]) ? x[i] - m : 0;
   fft(re, im);
   for (let k = 0; k <= M / 2; k++) {
     const [hr, hi] = patReponsePonderation(Math.max(k * fs / M, 1e-9), p);
@@ -198,24 +206,26 @@ function patPonderer(x, fs, p) {
   for (let i = 0; i < M; i++) im[i] = -im[i];
   fft(re, im);
   const out = new Float64Array(N);
-  for (let i = 0; i < N; i++) out[i] = re[i] / M;
+  for (let i = 0; i < N; i++) out[i] = isFinite(x[i]) ? re[i] / M : NaN;
   return out;
 }
 
-function patRms(x) { let s = 0; for (let i = 0; i < x.length; i++) s += x[i]*x[i]; return x.length ? Math.sqrt(s / x.length) : NaN; }
-function patVdv(x, fs) { let s = 0; for (let i = 0; i < x.length; i++) { const v = x[i]*x[i]; s += v*v; } return Math.pow(s / fs, 0.25); }
+function patRms(x) { let s = 0, n = 0; for (let i = 0; i < x.length; i++) if (isFinite(x[i])) { s += x[i]*x[i]; n++; } return n ? Math.sqrt(s / n) : NaN; }
+function patVdv(x, fs) { let s = 0; for (let i = 0; i < x.length; i++) if (isFinite(x[i])) { const v = x[i]*x[i]; s += v*v; } return Math.pow(s / fs, 0.25); }
 function patPic(x) { let m = 0; for (let i = 0; i < x.length; i++) { const a = Math.abs(x[i]); if (a > m) m = a; } return m; }
+function patNbValides(x) { let n = 0; for (let i = 0; i < x.length; i++) if (isFinite(x[i])) n++; return n; }
 
 // MTVV : maximum de la valeur efficace glissante, integration lineaire sur
 // 1 s (ISO 2631-1, 6.3.1).
 function patMtvv(x, fs) {
   const L = Math.max(1, Math.round(fs));
   if (x.length < L) return patRms(x);
-  let s = 0, mx = 0;
+  let s = 0, mx = 0, nTrous = 0;
+  const e = (k) => isFinite(x[k]) ? x[k]*x[k] : 0;
   for (let i = 0; i < x.length; i++) {
-    s += x[i]*x[i];
-    if (i >= L) s -= x[i-L]*x[i-L];
-    if (i >= L - 1) { const v = s / L; if (v > mx) mx = v; }
+    s += e(i); if (!isFinite(x[i])) nTrous++;
+    if (i >= L) { s -= e(i-L); if (!isFinite(x[i-L])) nTrous--; }
+    if (i >= L - 1 && nTrous === 0) { const v = s / L; if (v > mx) mx = v; }
   }
   return Math.sqrt(Math.max(mx, 0));
 }
@@ -257,11 +267,12 @@ function patAnalyserTelephone(i, t0, t1, axeVert) {
   const tA = Math.max(t0, debut), tB = Math.min(t1, fin);
   if (tB - tA < 10) return { erreur: `${acc.nomFichier} : moins de 10 s en commun avec la période choisie (vérifiez le décalage dans l'onglet Trajet).` };
   const fs = patFsMedian(acc.temps);
-  const signaux = acc.axes.map(v => patReechantillonner(acc.temps, v, dec, tA, tB, fs));
+  const signaux = acc.axes.map(v => patReechantillonner(acc.temps, v, dec, tA, tB, fs, fs));
   const nperseg = patPow2Au(fs);
   const fHaut = Math.min(80, 0.9 * fs / 2);
 
   const welch = signaux.map(s => patWelch(s, fs, nperseg));
+  if (welch.some(w => !w)) return { erreur: `${acc.nomFichier} : pas assez de signal continu sur la période (trous ou pauses).` };
   const rms120 = welch.map(w => patRmsBande(w, 1, 20));
   const rmsLarge = welch.map(w => patRmsBande(w, 1, fHaut));
 
@@ -273,6 +284,7 @@ function patAnalyserTelephone(i, t0, t1, axeVert) {
   const mtvv = ponderes.map(p => patMtvv(p, fs));
   const crete = ponderes.map((p, a) => patPic(p) / aw[a]);
   const duree = (tB - tA);
+  const dureeValide = patNbValides(signaux[0]) / fs;
 
   // Valeur totale ponderee par minute (blocs de 60 s ; dernier bloc garde
   // s'il dure au moins 30 s).
@@ -281,17 +293,22 @@ function patAnalyserTelephone(i, t0, t1, axeVert) {
   for (let d = 0; d < signaux[0].length; d += L) {
     const f = Math.min(d + L, signaux[0].length);
     if (f - d < 30 * fs) break;
-    let s = 0;
-    for (const p of ponderes) for (let k = d; k < f; k++) s += p[k]*p[k];
-    minutes.av.push(Math.sqrt(s / (f - d)));
+    let s = 0, nv = 0;
+    for (let k = d; k < f; k++) {
+      if (!ponderes.every(p => isFinite(p[k]))) continue;
+      for (const p of ponderes) s += p[k]*p[k];
+      nv++;
+    }
+    if (nv < 30 * fs) continue;            // minute surtout faite de trous
+    minutes.av.push(Math.sqrt(s / nv));
     minutes.xs.push((tA + (d + f) / 2 / fs) / 60);
-    minutes.durees.push((f - d) / fs);
+    minutes.durees.push(nv / fs);          // duree valide (pauses exclues)
   }
 
   return {
     nomFichier: acc.nomFichier, fs, tA, tB, duree, nperseg, df: fs / nperseg, fHaut,
     trous: patNombreTrous(acc.temps, fs), axeVert,
-    welch, rms120, rmsLarge, aw, av, vdv, vdvTotal, mtvv, crete, minutes,
+    welch, rms120, rmsLarge, aw, av, vdv, vdvTotal, mtvv, crete, minutes, dureeValide,
     vertical: ponderes[axeVert],
   };
 }
@@ -306,8 +323,9 @@ function patTransmissibilite(iSup, iPla, t0, t1, vertSup, vertPla) {
   if (tB - tA < 10) return { erreur: "Les deux téléphones ont moins de 10 s d'enregistrement en commun sur la période choisie (vérifiez les décalages dans l'onglet Trajet)." };
   const fs = Math.min(patFsMedian(a.temps), patFsMedian(b.temps));
   const nperseg = patPow2Au(fs);
-  const welchSup = a.axes.map(v => patWelch(patReechantillonner(a.temps, v, pa.dec, tA, tB, fs), fs, nperseg));
-  const welchPla = b.axes.map(v => patWelch(patReechantillonner(b.temps, v, pb.dec, tA, tB, fs), fs, nperseg));
+  const welchSup = a.axes.map(v => patWelch(patReechantillonner(a.temps, v, pa.dec, tA, tB, fs, patFsMedian(a.temps)), fs, nperseg));
+  const welchPla = b.axes.map(v => patWelch(patReechantillonner(b.temps, v, pb.dec, tA, tB, fs, patFsMedian(b.temps)), fs, nperseg));
+  if (welchSup.some(w => !w) || welchPla.some(w => !w)) return { erreur: "Pas assez de signal continu en commun (trous ou pauses) pour la transmissibilité." };
   const nb = welchSup[0].psd.length;
   const somme = (ws) => { const s = new Float64Array(nb); for (const w of ws) for (let k = 0; k < nb; k++) s[k] += w.psd[k]; return s; };
   const fHaut = Math.min(80, 0.9 * fs / 2);

@@ -237,3 +237,6 @@ footer{ text-align:center; color:var(--ink-soft); font-size:.82rem; padding:1rem
   #casqueResultats h3{ break-after:avoid; }
   .casque-table{ break-inside:auto; }
 }
+
+/* Controle qualite (v1.11) : ligne de voie a verifier */
+tr.qualite-alerte td{ background:var(--warn-bg); color:var(--warn-ink); }

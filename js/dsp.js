@@ -469,3 +469,64 @@ function lireCalibration(texte) {
   }
   return cal;
 }
+
+/* ===================================================== controle qualite (v1.11)
+   Indicateurs calcules sur les echantillons normalises (int16 / 32768), avant
+   toute calibration :
+   - nPleineEchelle : echantillons a +32767 ou -32768 (saturation numerique) ;
+   - creteDbfs, margeDb : crete en dBFS (re 1,0) et marge avant pleine echelle ;
+   - rmsDbfs, composanteContinueLsb : niveau efficace et moyenne (en LSB) ;
+   - plusLongPalier : plus longue suite d'echantillons identiques (voie figee
+     ou morte si elle est longue).
+   ========================================================================= */
+function controleQualiteVoie(canal) {
+  const n = canal.length;
+  let nPleine = 0, crete = 0, somme = 0, somme2 = 0, palier = 1, plusLong = n ? 1 : 0;
+  const haut = 32767 / 32768;
+  for (let i = 0; i < n; i++) {
+    const x = canal[i];
+    if (x >= haut || x <= -1) nPleine++;
+    const a = Math.abs(x);
+    if (a > crete) crete = a;
+    somme += x; somme2 += x * x;
+    if (i > 0) { if (x === canal[i - 1]) { if (++palier > plusLong) plusLong = palier; } else palier = 1; }
+  }
+  const rms = n ? Math.sqrt(somme2 / n) : 0;
+  const creteDbfs = crete > 0 ? 20 * Math.log10(crete) : -Infinity;
+  return {
+    nPleineEchelle: nPleine, creteDbfs, margeDb: -creteDbfs,
+    rmsDbfs: rms > 0 ? 20 * Math.log10(rms) : -Infinity,
+    composanteContinueLsb: n ? (somme / n) * 32768 : 0,
+    plusLongPalier: plusLong,
+  };
+}
+
+/* Discontinuites aux frontieres des blocs audio du Teensy (128 echantillons) :
+   un bloc perdu (file d'enregistrement pleine, memoire audio epuisee) laisse
+   un saut a une frontiere de bloc, au meme echantillon sur toutes les voies.
+   Saut = |x[i] - x[i-1]| superieur a `seuil` fois la moyenne des 8 ecarts
+   voisins (+ 1 LSB). Temoin : meme statistique au milieu des blocs (i % 128
+   = 64), qui doit rester nulle ou presque. Renvoie les positions (en
+   echantillons) ou au moins `minVoies` voies sautent ensemble. */
+function discontinuitesBlocs(canaux, taille, seuil, minVoies) {
+  taille = taille || 128; seuil = seuil || 12;
+  if (minVoies === undefined) minVoies = Math.min(2, canaux.length);
+  const n = canaux.length ? canaux[0].length : 0;
+  const lsb = 1 / 32768;
+  function saut(c, i) {
+    if (i < 5 || i + 4 >= n) return false;
+    const d = Math.abs(c[i] - c[i - 1]);
+    let s = 0;
+    for (let k = -4; k <= 4; k++) if (k !== 0) s += Math.abs(c[i + k] - c[i + k - 1]);
+    return d > seuil * (s / 8 + lsb);
+  }
+  const positions = [];
+  let temoin = 0;
+  for (let i = taille; i < n; i += taille) {
+    let nb = 0, nbT = 0;
+    for (const c of canaux) { if (saut(c, i)) nb++; if (saut(c, i - taille / 2)) nbT++; }
+    if (nb >= minVoies) positions.push(i);
+    if (nbT >= minVoies) temoin++;
+  }
+  return { positions, temoin, taille, seuil, minVoies };
+}

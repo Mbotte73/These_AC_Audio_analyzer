@@ -88,10 +88,12 @@ test.describe("phyphox.js — parsing pur (sans fichier)", () => {
 });
 
 test.describe("vol.js — horodatage et LAeq court terme (sans fichier)", () => {
+  // v1.11 : la ligne "Date et heure" des anciens TXT est l'heure de FIN ; le
+  // debut s'en deduit avec "Duree (ms)" (cas complet : horodatage-phyphox-zip.spec.js).
   test("extraireHorodatageTxt : ligne presente vs \"NON DISPONIBLE\"", async ({ page }) => {
     await page.goto("/index.html");
     const res = await page.evaluate(() => {
-      const d1 = extraireHorodatageTxt("Date et heure : 2026-09-20 14:30:05\nautre ligne");
+      const d1 = extraireHorodatageTxt("Date et heure : 2026-09-20 14:30:15\nDuree (ms) : 10000\nautre ligne");
       const d2 = extraireHorodatageTxt("Date et heure : NON DISPONIBLE, horloge non synchronisee");
       return {
         d1: d1 ? [d1.getFullYear(), d1.getMonth(), d1.getDate(), d1.getHours(), d1.getMinutes(), d1.getSeconds()] : null,
@@ -129,7 +131,7 @@ test.describe("onglet Vol — integration avec fichiers CSV synthetiques", () =>
     const txtPath = path.join(dir, "mesure.txt");
     const { fs, canaux } = genererTonPur({ freqHz: 1000, niveauDbfsRms: -20, dureeS: 2, nCh: 4 });
     ecrireWavFichier(wavPath, fs, canaux);
-    const txt = construireCalibrationTxt([100,100,100,100]) + "\nDate et heure : 2026-09-20 14:30:00\n";
+    const txt = construireCalibrationTxt([100,100,100,100]) + "\nDate et heure : 2026-09-20 14:30:02\nDuree (ms) : 2000\n";
     fsNode.writeFileSync(txtPath, txt);
 
     await page.goto("/index.html");
