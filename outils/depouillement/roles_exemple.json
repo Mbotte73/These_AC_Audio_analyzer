@@ -1,0 +1,12 @@
+{
+  "_aide": "Copier en analyse/roles.json et completer. Voies : texte libre. micro_interieur / micro_exterieur : numero de voie. Telephones : cle = deviceModel de meta/device.csv ; role = plancher | matelas | autre ; axe_vertical = x | y | z.",
+  "voies": { "0": "", "1": "", "2": "", "3": "" },
+  "micro_interieur": null,
+  "micro_exterieur": null,
+  "telephones": {
+    "22011119UY": { "role": "", "axe_vertical": "" },
+    "EML-L29":    { "role": "", "axe_vertical": "" }
+  },
+  "configuration": "",
+  "deroule": ""
+}
