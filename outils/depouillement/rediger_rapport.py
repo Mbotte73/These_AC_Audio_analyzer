@@ -56,6 +56,7 @@ def main():
     ap.add_argument("--donnees", type=Path, required=True)
     ap.add_argument("--analyse", type=Path, required=True)
     ap.add_argument("--config", type=Path, required=True)
+    ap.add_argument("--wav", help="WAV a traiter quand audio/ en contient plusieurs")
     a = ap.parse_args()
     out = a.analyse / "rapport"
     R = json.loads((a.analyse / "resultats.json").read_text(encoding="utf-8"))
@@ -63,9 +64,12 @@ def main():
     J = json.loads((out / "figures" / "analyseur_journal.json").read_text(encoding="utf-8"))
     cfg = json.loads(a.config.read_text(encoding="utf-8"))
     npz = np.load(a.analyse / "audio_intermediaire.npz")
-    wav = next(p for p in a.donnees.iterdir() if p.suffix.lower() == ".wav")
-    txt = dp.lire_txt(wav.with_suffix(".TXT"))
-    zips = sorted(p for p in a.donnees.iterdir() if p.suffix.lower() == ".zip")
+    inv = dp.inventaire(a.donnees, a.wav)
+    if inv["wav"] is None or inv["txt"] is None:
+        raise SystemExit(f"WAV et TXT introuvables ou ambigus dans {a.donnees} : choisir avec --wav.")
+    wav = inv["wav"]
+    txt = dp.lire_txt(inv["txt"])
+    zips = inv["zips"]
     phs = {p.name: dp.lire_phyphox(p) for p in zips}
     accs = {p["device"].get("deviceModel"): p for p in phs.values() if any("acceleration" in e.lower() for e in p["entetes"])}
     gpss = [p for p in phs.values() if any("latitude" in e.lower() for e in p["entetes"])]

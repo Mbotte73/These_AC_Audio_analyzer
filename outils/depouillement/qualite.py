@@ -472,6 +472,7 @@ def main():
     ap.add_argument("--analyse", type=Path, required=True)
     ap.add_argument("--sortie", type=Path, required=True)
     ap.add_argument("--config", type=Path, required=True)
+    ap.add_argument("--wav", help="WAV a traiter quand audio/ en contient plusieurs")
     a = ap.parse_args()
     cfg = json.loads(a.config.read_text(encoding="utf-8"))
     figdir = a.sortie / "figures"
@@ -479,8 +480,11 @@ def main():
     res = json.loads((a.analyse / "resultats.json").read_text(encoding="utf-8"))
     npz = np.load(a.analyse / "audio_intermediaire.npz")
     bf = np.load(a.analyse / "bande_fine.npz")
-    wav = next(p for p in a.donnees.iterdir() if p.suffix.lower() == ".wav")
-    txt = dp.lire_txt(wav.with_suffix(".TXT"))
+    inv = dp.inventaire(a.donnees, a.wav)
+    if inv["wav"] is None or inv["txt"] is None:
+        raise SystemExit(f"WAV et TXT introuvables ou ambigus dans {a.donnees} : choisir avec --wav.")
+    wav = inv["wav"]
+    txt = dp.lire_txt(inv["txt"])
     out = {}
 
     qa, coh = qualite_audio(res, npz, txt)
@@ -489,7 +493,7 @@ def main():
     out["fiches"] = dict(micro=MIC, can=ADC, quantification_16_bits_dbfs=QUANT16_DBFS)
     figs = [fig_plancher(qa, figdir)]
 
-    zips = sorted(p for p in a.donnees.iterdir() if p.suffix.lower() == ".zip")
+    zips = inv["zips"]
     phs = [dp.lire_phyphox(z) for z in zips]
     accs = [p for p in phs if any("acceleration" in e.lower() for e in p["entetes"])]
     tels = []

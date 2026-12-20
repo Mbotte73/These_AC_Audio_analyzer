@@ -13,15 +13,36 @@ analyse/.venv/Scripts/python -m pip install numpy scipy soundfile matplotlib pan
 npm install && npx playwright install chromium      # pour figures_analyseur.js
 ```
 
+## Rangement des données
+
+Un dossier par campagne dans `Data/` (jamais versionné), rangé par `ranger_donnees.py` :
+
+```
+Data/<campagne>/
+  audio/                 WAV + TXT du Teensy, par paire
+  accelero/<appareil>/   exports phyphox de l'accéléromètre (appareil = deviceBrand + deviceModel de meta/device.csv)
+  gps/<appareil>/        exports phyphox du GPS
+  doublons/              exports cumulatifs déjà contenus dans un export plus récent (même appareil, même START) ; jamais lu
+```
+
+`python outils/depouillement/ranger_donnees.py Data/<campagne> [--archive ZIP_DRIVE]` affiche le plan ;
+`--appliquer` l'exécute. Rien n'est supprimé ni écrasé : les fichiers du dossier sont déplacés (les liens
+physiques restent valides), ceux de l'archive sont extraits en copie, vérifiés par taille et SHA-256.
+
+Les scripts lisent aussi l'ancien rangement à plat (WAV, TXT et ZIP directement dans le dossier). Les ZIP
+sont triés sur leur nom de fichier seul : l'ordre est le même dans les deux rangements (`roles.json` →
+`accel_ordre` en dépend). Quand `audio/` contient plusieurs WAV, choisir l'enregistrement avec `--wav`
+(par ex. `--wav 120307`), pour `depouillement.py`, `qualite.py`, `rediger_rapport.py` et `figures_analyseur.js`.
+
 ## Ordre d'exécution (depuis la racine du dépôt)
 
 | Étape | Commande | Produit |
 |---|---|---|
 | 0. Vérification | `python outils/depouillement/verification.py` | 37 contrôles sur signaux de synthèse (sinus 1 kHz et 100 Hz, bruit rose, silence, découpage en blocs, ISO 2631-1, pauses, corrélation) |
-| 0 bis. Comparaison à l'analyseur | `python outils/depouillement/comparer_dsp_js.py Data/2026-11-26_ambulance/103711.WAV 60` | écart Python / `dsp.js` sur 60 s du vrai fichier (attendu < 0,1 dB ; obtenu < 0,001 dB) |
+| 0 bis. Comparaison à l'analyseur | `python outils/depouillement/comparer_dsp_js.py Data/2026-11-26_ambulance/audio/103711.WAV 60` | écart Python / `dsp.js` sur 60 s du vrai fichier (attendu < 0,1 dB ; obtenu < 0,001 dB) |
 | 1. Rôles | copier `roles_exemple.json` en `analyse/roles.json` et le remplir d'après la fiche | voies intérieure et extérieure, téléphones, axes verticaux, transmissibilité |
 | 2. Dépouillement | `python outils/depouillement/depouillement.py --donnees Data/2026-11-26_ambulance --sortie analyse --config analyse/roles.json` | `resultats.json`, `niveaux_par_seconde.csv`, `tiers_octave_global.csv`, `synthese.md`, figures, extraits de 30 s |
-| 3. Bande fine | `python outils/depouillement/bande_fine.py Data/2026-11-26_ambulance/103711.WAV analyse/bande_fine.npz 1,2 2000` | DSP par seconde 0-2 kHz (raies, tonalités) |
+| 3. Bande fine | `python outils/depouillement/bande_fine.py Data/2026-11-26_ambulance/audio/103711.WAV analyse/bande_fine.npz 1,2 2000` | DSP par seconde 0-2 kHz (raies, tonalités) |
 | 4. Qualité | `python outils/depouillement/qualite.py --donnees Data/2026-11-26_ambulance --analyse analyse --sortie analyse/rapport --config analyse/roles.json` | `qualite.json`, figures `py_*` (style de l'analyseur), extraits tonaux |
 | 5. Figures de l'analyseur | `node outils/depouillement/figures_analyseur.js Data/2026-11-26_ambulance analyse/rapport/figures analyse/roles.json` | figures `analyseur_*` exportées par `index.html` lui-même (Playwright) |
 | 6. Rapport | `python outils/depouillement/rediger_rapport.py --donnees Data/2026-11-26_ambulance --analyse analyse --config analyse/roles.json` | `analyse/rapport/rapport.md` et `rapport.html` (autonome, figures intégrées) |

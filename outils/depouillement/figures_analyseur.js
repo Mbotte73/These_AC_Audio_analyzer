@@ -6,7 +6,10 @@
 // Comparaison, Trajet et Exposition patient, et une capture des tableaux.
 //
 // Usage (depuis la racine du depot) :
-//   node outils/depouillement/figures_analyseur.js <dossier_donnees> <dossier_sortie> [roles.json]
+//   node outils/depouillement/figures_analyseur.js <dossier_donnees> <dossier_sortie> [roles.json] [--wav NOM]
+// Dossier de donnees range en sous-dossiers (audio/, accelero/<appareil>/,
+// gps/<appareil>/ ; doublons/ ignore) ou a plat (ancien rangement), comme
+// depouillement.inventaire. --wav : WAV a charger quand audio/ en contient plusieurs.
 // roles.json : meme fichier que depouillement.py (micro_interieur,
 // micro_exterieur, transmissibilite.entree / .sortie = deviceModel).
 const { chromium } = require("@playwright/test");
@@ -15,11 +18,40 @@ const fs = require("fs");
 const path = require("path");
 const http = require("http");
 
-const [dossierDonnees, dossierSortie, cheminRoles] = process.argv.slice(2);
+const argv = process.argv.slice(2);
+const iWav = argv.indexOf("--wav");
+const wavChoisi = iWav >= 0 ? argv.splice(iWav, 2)[1] : null;
+const [dossierDonnees, dossierSortie, cheminRoles] = argv;
 if (!dossierDonnees || !dossierSortie) { console.error("Usage : node figures_analyseur.js <donnees> <sortie> [roles.json]"); process.exit(2); }
 const racine = path.resolve(__dirname, "..", "..");
 const roles = cheminRoles ? JSON.parse(fs.readFileSync(cheminRoles, "utf8")) : {};
-fs.mkdirSync(dossierSortie, { recursive: true });
+if (!process.env.INVENTAIRE_SEUL) fs.mkdirSync(dossierSortie, { recursive: true });
+
+// Fichiers de la campagne, en chemins relatifs a dossierDonnees. Les ZIP sont
+// tries sur leur nom de fichier seul : meme ordre qu'avec le rangement a plat
+// (roles.accel_ordre en depend).
+function inventaire(dossier, wavVoulu) {
+  const estDossier = (rel) => fs.existsSync(path.join(dossier, rel)) && fs.statSync(path.join(dossier, rel)).isDirectory();
+  const lister = (rel) => fs.readdirSync(path.join(dossier, rel)).map(f => path.join(rel, f)).filter(f => fs.statSync(path.join(dossier, f)).isFile());
+  const sousDossiers = (rel) => estDossier(rel) ? fs.readdirSync(path.join(dossier, rel)).map(d => path.join(rel, d)).filter(estDossier) : [];
+  const range = ["audio", "accelero", "gps"].some(estDossier);
+  const fichiersAudio = range ? (estDossier("audio") ? lister("audio") : []) : lister(".");
+  const zips = (range ? ["accelero", "gps"].flatMap(sousDossiers).flatMap(lister) : fichiersAudio).filter(f => /\.zip$/i.test(f));
+  // comparaison par code de caractere, comme le .sort() de l'ancien rangement a plat
+  const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  const parNom = (a, b) => cmp(path.basename(a), path.basename(b)) || cmp(a, b);
+  const wavs = fichiersAudio.filter(f => /\.wav$/i.test(f)).sort(parNom);
+  let wav = null;
+  if (wavVoulu) wav = wavs.find(f => path.basename(f).toLowerCase() === wavVoulu.toLowerCase() || path.parse(f).name.toLowerCase() === path.parse(wavVoulu).name.toLowerCase());
+  else if (wavs.length === 1) wav = wavs[0];
+  if (!wav) throw new Error(`WAV introuvable ou ambigu dans ${dossier} (${wavs.map(f => path.basename(f)).join(", ") || "aucun"}) : choisir avec --wav`);
+  const txt = fichiersAudio.find(f => f.toLowerCase() === wav.toLowerCase().replace(/\.wav$/, ".txt"));
+  return {
+    range, wav, txt,
+    accs: zips.filter(f => /^acc.*\.zip$/i.test(path.basename(f))).sort(parNom),
+    gps: zips.filter(f => /gps.*\.zip$/i.test(path.basename(f))).sort(parNom),
+  };
+}
 
 function attendreServeur(url, delaiMs) {
   const fin = Date.now() + delaiMs;
@@ -45,6 +77,9 @@ async function enregistrerCanvas(page, selecteur, prefixe) {
   return noms;
 }
 
+// INVENTAIRE_SEUL=1 : affiche les fichiers retenus et s'arrete (controle du rangement).
+if (process.env.INVENTAIRE_SEUL) { console.log(JSON.stringify(inventaire(dossierDonnees, wavChoisi), null, 1)); process.exit(0); }
+
 (async () => {
   const serveur = spawn(process.execPath, [path.join(racine, "tests", "static-server.js")], { cwd: racine, stdio: "ignore" });
   const journal = {};
@@ -57,11 +92,7 @@ async function enregistrerCanvas(page, selecteur, prefixe) {
     page.on("pageerror", e => erreurs.push(e.message));
     await page.goto("http://127.0.0.1:4173/index.html");
 
-    const fichiers = fs.readdirSync(dossierDonnees);
-    const wav = fichiers.find(f => /\.wav$/i.test(f));
-    const txt = fichiers.find(f => f.toLowerCase() === wav.toLowerCase().replace(/\.wav$/, ".txt"));
-    const accs = fichiers.filter(f => /^acc.*\.zip$/i.test(f)).sort();
-    const gps = fichiers.filter(f => /gps.*\.zip$/i.test(f)).sort();
+    const { wav, txt, accs, gps } = inventaire(dossierDonnees, wavChoisi);
     console.log("Chargement de", wav, "et", txt);
     await page.locator("#inputFichiers").setInputFiles([path.join(dossierDonnees, wav), path.join(dossierDonnees, txt)]);
     await page.locator("#btnAnalyser").waitFor({ state: "visible" });
@@ -99,7 +130,7 @@ async function enregistrerCanvas(page, selecteur, prefixe) {
     if (gps.length) {
       await depots.nth(0).locator('input[type="file"]').setInputFiles(path.join(dossierDonnees, gps[gps.length - 1]));
       await page.waitForTimeout(500);
-      journal.trajet.gps.push({ fichier: gps[gps.length - 1], message: (await depots.nth(0).locator(".avertissement").textContent()).trim() });
+      journal.trajet.gps.push({ fichier: path.basename(gps[gps.length - 1]), message: (await depots.nth(0).locator(".avertissement").textContent()).trim() });
     }
     for (let i = 0; i < accs.length; i++) {
       const depot = depots.nth(1 + i);
@@ -109,7 +140,7 @@ async function enregistrerCanvas(page, selecteur, prefixe) {
       await depot.locator(".vol-recaler-correlation").click();
       const resultat = (await depot.locator(".vol-resultat-correlation").textContent()).trim();
       const modele = await page.evaluate(k => volAccel[k].nomFichier, i);
-      journal.trajet.accel.push({ fichier: accs[i], charge, resultat, decalage: await page.evaluate(k => volDecalages.accel[k], i), modele });
+      journal.trajet.accel.push({ fichier: path.basename(accs[i]), charge, resultat, decalage: await page.evaluate(k => volDecalages.accel[k], i), modele });
       console.log(" ", accs[i], "->", resultat);
     }
     await page.evaluate(() => redessinerVol());

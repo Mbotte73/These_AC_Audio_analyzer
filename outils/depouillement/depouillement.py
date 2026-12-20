@@ -15,7 +15,11 @@ Le WAV est lu par blocs (jamais en entier en memoire), filtres IIR a etat
 conserve d'un bloc a l'autre. Rien n'est ecrit dans le dossier des donnees.
 
 Usage :
-  python depouillement.py --donnees Data/2026-11-26_ambulance --sortie analyse [--config roles.json]
+  python depouillement.py --donnees Data/2026-11-26_ambulance --sortie analyse [--config roles.json] [--wav 103711]
+
+Le dossier de donnees peut etre range en sous-dossiers (audio/, accelero/<appareil>/,
+gps/<appareil>/, doublons/ ignore ; voir ranger_donnees.py) ou a plat (ancien
+rangement). --wav est requis quand audio/ contient plusieurs WAV.
 
 Sans --config (ou si un role y manque), les analyses qui dependent des roles
 (attenuation couveuse, transmissibilite, ISO 2631-1, chocs) sont sautees et
@@ -394,6 +398,41 @@ def reinserer_pauses(temps, chrono):
     k = np.searchsorted(t_seg, temps, side="left") - 1
     k = np.clip(k, 0, len(dec) - 1)
     return temps + dec[k]
+
+
+SOUS_DOSSIERS = ("audio", "accelero", "gps")
+
+
+def inventaire(donnees: Path, wav: str | None = None) -> dict:
+    """Fichiers d'une campagne.
+
+    - Rangement en sous-dossiers (ranger_donnees.py) : audio/ (WAV + TXT),
+      accelero/<appareil>/ et gps/<appareil>/ (ZIP phyphox). doublons/ (exports
+      cumulatifs deja contenus dans un export plus recent) n'est jamais lu.
+    - Ancien rangement a plat : WAV, TXT et ZIP directement dans le dossier.
+    Les ZIP sont tries sur leur nom de fichier seul (et non sur le chemin) :
+    l'ordre est le meme qu'avec l'ancien rangement a plat.
+    `wav` : nom ou racine du WAV a traiter quand il y en a plusieurs."""
+    range_ = any((donnees / d).is_dir() for d in SOUS_DOSSIERS)
+    if range_:
+        d_audio = donnees / "audio"
+        wavs = sorted(p for p in d_audio.iterdir() if p.suffix.lower() == ".wav") if d_audio.is_dir() else []
+        zips = [p for d in ("accelero", "gps") if (donnees / d).is_dir() for p in (donnees / d).glob("*/*.zip")]
+    else:
+        wavs = sorted(p for p in donnees.iterdir() if p.suffix.lower() == ".wav")
+        zips = list(donnees.glob("*.zip"))
+    zips = sorted(zips, key=lambda p: (p.name, str(p)))
+    choisi = None
+    if wav is not None:
+        choisi = next((p for p in wavs if p.name.lower() == wav.lower() or p.stem.lower() == Path(wav).stem.lower()), None)
+        if choisi is None:
+            raise SystemExit(f"WAV {wav} absent de {donnees} ({', '.join(p.name for p in wavs) or 'aucun WAV'}).")
+    elif len(wavs) == 1:
+        choisi = wavs[0]
+    txt = None
+    if choisi is not None:
+        txt = next((p for p in (choisi.with_suffix(".TXT"), choisi.with_suffix(".txt")) if p.exists()), None)
+    return dict(range=range_, wavs=wavs, wav=choisi, txt=txt, zips=zips)
 
 
 def lire_phyphox(chemin: Path) -> dict:
@@ -825,6 +864,7 @@ def main():
     ap.add_argument("--sortie", type=Path, required=True)
     ap.add_argument("--config", type=Path)
     ap.add_argument("--max-s", type=float, help="limiter l'audio aux N premières secondes (essai rapide)")
+    ap.add_argument("--wav", help="WAV à traiter quand audio/ en contient plusieurs (nom ou racine, ex. 120307)")
     args = ap.parse_args()
     cfg = json.loads(args.config.read_text(encoding="utf-8")) if args.config and args.config.exists() else {}
     out = args.sortie
@@ -833,12 +873,16 @@ def main():
     resume = dict(attente=[])
 
     # ---------------------------------------------------------- inventaire
-    wavs = sorted({p.resolve() for p in args.donnees.iterdir() if p.suffix.lower() == ".wav"})
-    zips = sorted(args.donnees.glob("*.zip"))
-    if len(wavs) != 1:
-        raise SystemExit(f"{len(wavs)} WAV trouvés : ce script traite un enregistrement à la fois.")
-    wav = wavs[0]
-    txt = lire_txt(wav.with_suffix(".TXT") if wav.with_suffix(".TXT").exists() else wav.with_suffix(".txt"))
+    inv = inventaire(args.donnees, args.wav)
+    zips = inv["zips"]
+    if inv["wav"] is None:
+        raise SystemExit(f"{len(inv['wavs'])} WAV trouvés ({', '.join(p.name for p in inv['wavs'])}) : "
+                         "ce script traite un enregistrement à la fois, choisir avec --wav.")
+    wav = inv["wav"].resolve()
+    if inv["txt"] is None:
+        raise SystemExit(f"{wav.name} : pas de TXT à côté du WAV (calibration et heure inconnues).")
+    txt = lire_txt(inv["txt"])
+    print(f"Inventaire ({'sous-dossiers' if inv['range'] else 'à plat'}) : {wav.name}, {len(zips)} ZIP phyphox")
     phs = [lire_phyphox(z) for z in zips]
     accs = [p for p in phs if any("acceleration" in e.lower() for e in p["entetes"])]
     gpss = [p for p in phs if any("latitude" in e.lower() for e in p["entetes"])]
