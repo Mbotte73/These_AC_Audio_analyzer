@@ -1,6 +1,6 @@
 # Données des figures de thèse (`analyse/figures_these/`)
 
-Produit le 21/12/2026 13:41 par `outils/depouillement/figures_these.py` (une commande, depuis la racine du dépôt) :
+Produit le 21/12/2026 14:50 par `outils/depouillement/figures_these.py` (une commande, depuis la racine du dépôt) :
 
 ```
 analyse/.venv/Scripts/python.exe outils/depouillement/figures_these.py
@@ -27,6 +27,8 @@ Les CSV et ce LISEZMOI sont recopiés, à chaque exécution, dans `outils/depoui
 - **Plage commune (04/12, figure 6)** : intersection du son (120307 + 123205), des points GPS gardés par `vibrations_gps` (180 premières secondes et sauts exclus) et de l'accéléromètre : 11:10:49 → 11:33:41. Minutes consécutives depuis le début ; minute gardée si au moins 30 s valides pour chaque grandeur. Minute du freinage = celle qui contient la plus forte décélération (vitesse GPS gardée lissée sur 3 s, comme `hyperlapse.freinage`) : 11:22:11, 2.2 m/s², de 99 à 26 km/h (extrêmes à ±15 s).
 
 - **Figure 5** : pas de 10 s depuis le START du Huawei ; vitesse = moyenne des points GPS bruts (sans sauts) du pas ; LAeq = moyenne énergétique des 4 voies et des secondes du pas ; a_v sur les secondes du pas ; valeur vide si moins de 5 s valides. Les rôles des 4 voies du 04/12 ne sont pas renseignés : « 4 voies » = les 4 micros, quelle que soit leur position.
+
+- **Trajectoire par seconde (04/12)** : `trajet_par_seconde_these.csv`, 1956 secondes depuis 11:04:23 (grille de la figure 5 : un pas de 10 s = 10 lignes), vitesse GPS, LAeq 1 s des 4 voies, a_v 1 s, repères de l'arrêt et du plus fort freinage, positions GPS. Source unique des valeurs affichées par l'hyperlapse (`outils/video/`). **Il contient des positions : il reste dans `analyse/figures_these/` et n'est jamais copié dans `resultats_figures/`** (exclu de la publication ; le contrôle des positions vérifie à chaque exécution qu'il les détecte bien dans ce fichier).
 
 ## Repères (chiffres de la thèse réunis ici)
 
@@ -182,6 +184,7 @@ Fichier complet : `comparaison_document_20-12.csv`. Écart relatif = (recalculé
 - `figB_depassement_LAeq1s_voie0_roulage_2611.csv`
 - `laeq_roulage_4_positions_2611.csv`
 - `ponderation_A_iir_analytique_voie0_roulage_2611.csv`
+- `trajet_par_seconde_these.csv`
 - `fig2_av_par_situation_0412.png`
 - `fig3_attenuation_2611.png`
 - `fig4_ecart_vibration_verticale_matelas_2611.png`

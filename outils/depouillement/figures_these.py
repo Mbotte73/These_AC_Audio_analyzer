@@ -16,9 +16,11 @@ l'écart de vibration par tiers d'octave). Toute moyenne de plusieurs voies ou d
 secondes est énergétique (moyenne des carrés de pression), jamais arithmétique en dB.
 
 Sorties (analyse/figures_these/) : figA_*, figB_*, fig2_* ... fig6_* (.csv et .png),
-verification_ralenti_0412.png, LISEZMOI.md, comparaison_document_20-12.csv, cache/.
+verification_ralenti_0412.png, LISEZMOI.md, comparaison_document_20-12.csv, cache/, et
+trajet_par_seconde_these.csv (04/12, par seconde, AVEC positions GPS : source de l'hyperlapse).
 Étape finale : les CSV et le LISEZMOI.md sont copiés dans outils/depouillement/resultats_figures/
-(versionné), après contrôle qu'aucun ne contient de position GPS (controle_positions).
+(versionné), après contrôle qu'aucun ne contient de position GPS (controle_positions) ;
+trajet_par_seconde_these.csv n'est jamais copié (NON_PUBLIES).
 """
 from __future__ import annotations
 
@@ -729,6 +731,64 @@ def fig_5(c, out):
                 av_arret_10s=float(np.sqrt(np.nanmean(A[arret] ** 2))))
 
 
+TRAJET_S = "trajet_par_seconde_these.csv"     # contient des positions GPS : jamais publié (voir publier)
+NON_PUBLIES = {TRAJET_S}
+
+
+def trajet_par_seconde(c, out, F6):
+    """Trajectoire par seconde du 04/12, horloge Huawei : source unique des valeurs incrustées dans l'hyperlapse
+    (outils/video). Mêmes données et même recalage que la figure 5 (WAV 120307 recalé segment par segment,
+    123205 raccordé par les TXT, GPS recalé par vibrations_gps.recalage) ; secondes sur la grille de la figure 5
+    (seconde k = [t0 + k, t0 + k + 1), t0 = 1er temps de l'accéléromètre), si bien qu'un pas de 10 s de la
+    figure 5 = 10 lignes. Pour retrouver exactement une moyenne sur plusieurs secondes :
+      vitesse = moyenne des vitesses pondérée par n_points_GPS ; LAeq = 10·log10 de la moyenne de 10^(L/10)
+      pondérée par n_secondes_son ; a_v = racine de la moyenne de a_v_1s² (n_secondes_accel = 1).
+    Positions : points GPS bruts sans les sauts, interpolés au centre de la seconde s'il y a un point à 1,5 s au plus.
+    Ce fichier contient des positions GPS : il reste dans analyse/ et n'est jamais copié dans resultats_figures/."""
+    t0 = c["ac"]["t0_abs"] + c["res"]["tg"][0]
+    t_fin = c["ac"]["t0_abs"] + c["res"]["tg"][-1]
+    n = int((t_fin - t0) // 1)
+    rang = lambda t: np.floor(np.asarray(t) - t0).astype(int)  # noqa: E731
+    g = c["g"]
+    tb, vb = c["tb"], c["vb_kmh"]
+    lat_b, lon_b, hacc_b = g["lat"][c["brut"]], g["lon"][c["brut"]], g["hacc"][c["brut"]]
+    kv, ks, ka = rang(tb), rang(c["t_son"]), rang(c["t_acc"])
+    s_v = np.bincount(kv[(kv >= 0) & (kv < n)], vb[(kv >= 0) & (kv < n)], minlength=n)
+    n_v = np.bincount(kv[(kv >= 0) & (kv < n)], minlength=n)
+    ok_s = (ks >= 0) & (ks < n)
+    s_e = np.bincount(ks[ok_s], c["e_son"][ok_s], minlength=n)
+    n_s = np.bincount(ks[ok_s], minlength=n)
+    av2 = np.sum(c["ms"], 1)                                           # a_v(1 s)² (NaN si seconde invalide)
+    ok_a = (ka >= 0) & (ka < n) & np.isfinite(av2)
+    s_a = np.bincount(ka[ok_a], av2[ok_a], minlength=n)
+    n_a = np.bincount(ka[ok_a], minlength=n)
+    tc = t0 + np.arange(n) + 0.5
+    j = np.clip(np.searchsorted(tb, tc), 1, len(tb) - 1)
+    proche = np.minimum(np.abs(tb[j - 1] - tc), np.abs(tb[j] - tc)) <= 1.5
+    lat = np.where(proche, np.interp(tc, tb, lat_b), np.nan)
+    lon = np.where(proche, np.interp(tc, tb, lon_b), np.nan)
+    hacc = np.where(proche, np.interp(tc, tb, hacc_b), np.nan)
+    k_fr = int(rang(F6["t_freinage_epoch"]))
+    lignes = []
+    with np.errstate(invalid="ignore", divide="ignore"):
+        v = np.where(n_v > 0, s_v / np.maximum(n_v, 1), np.nan)
+        la = np.where(n_s > 0, dp.db(s_e / np.maximum(n_s, 1), dp.PREF), np.nan)
+        av = np.where(n_a > 0, np.sqrt(s_a / np.maximum(n_a, 1)), np.nan)
+    for k in range(n):
+        lignes.append((k + 0.5, datetime.fromtimestamp(tc[k]).strftime("%H:%M:%S.%f")[:10], float(tc[k]), float(v[k]), int(n_v[k]),
+                       float(la[k]), int(n_s[k]), float(av[k]), int(n_a[k]),
+                       int(c["t_arret0"] <= tc[k] <= c["t_depart"]), int(k == k_fr),
+                       float(lat[k]), float(lon[k]), float(hacc[k])))
+    ecrire_csv(out / TRAJET_S, ["t_depuis_debut_s", "heure_huawei", "t_huawei_epoch_s", "vitesse_GPS_kmh", "n_points_GPS",
+                                "LAeq_4voies_1s_dBA", "n_secondes_son", "a_v_1s_ms2", "n_secondes_accel",
+                                "arret_avant_depart", "plus_fort_freinage", "latitude", "longitude", "precision_horizontale_m"],
+               lignes, [1, 0, 3, 2, 0, 3, 0, 4, 0, 0, 0, 7, 7, 1])
+    fin_son = float(c["t_son"].max() + 0.5)
+    return dict(fichier=str(out / TRAJET_S), n=n, t0=heure(t0), fin_son=heure(fin_son), fin_son_epoch=fin_son,
+                debut_arret=heure(c["t_arret0"]), depart=heure(c["t_depart"]), freinage=heure(F6["t_freinage_epoch"]),
+                secondes_sans_son=int((n_s == 0).sum()), secondes_deux_son=int((n_s > 1).sum()))
+
+
 def fig_6(c, out):
     g = c["g"]
     gk = g["garde"]
@@ -981,6 +1041,12 @@ def ecrire_lisezmoi(out, R, comp):
     w("- **Figure 5** : pas de 10 s depuis le START du Huawei ; vitesse = moyenne des points GPS bruts (sans sauts) du pas ; LAeq = moyenne "
       "énergétique des 4 voies et des secondes du pas ; a_v sur les secondes du pas ; valeur vide si moins de 5 s valides. Les rôles des "
       "4 voies du 04/12 ne sont pas renseignés : « 4 voies » = les 4 micros, quelle que soit leur position.\n")
+    TS = R["TS"]
+    w(f"- **Trajectoire par seconde (04/12)** : `{TRAJET_S}`, {TS['n']} secondes depuis {TS['t0']} (grille de la figure 5 : un pas de "
+      "10 s = 10 lignes), vitesse GPS, LAeq 1 s des 4 voies, a_v 1 s, repères de l'arrêt et du plus fort freinage, positions GPS. "
+      "Source unique des valeurs affichées par l'hyperlapse (`outils/video/`). **Il contient des positions : il reste dans "
+      "`analyse/figures_these/` et n'est jamais copié dans `resultats_figures/`** (exclu de la publication ; le contrôle des positions "
+      "vérifie à chaque exécution qu'il les détecte bien dans ce fichier).\n")
 
     PA, RP = R["PA"], R["RP"]
     w("## Repères (chiffres de la thèse réunis ici)\n")
@@ -1182,10 +1248,19 @@ def publier(out: Path, dest: Path, g: dict):
     """Copie les CSV et le LISEZMOI.md de `out` dans `dest` (dossier versionné), après contrôle des positions.
     Rien n'est supprimé dans `dest` ; un fichier du même nom est remplacé."""
     import shutil
-    fichiers = sorted(out.glob("*.csv")) + [out / "LISEZMOI.md"]
+    fichiers = [p for p in sorted(out.glob("*.csv")) if p.name not in NON_PUBLIES] + [out / "LISEZMOI.md"]
     problemes = controle_positions(fichiers, g["lat"], g["lon"])
     if problemes:
         raise SystemExit("Publication refusée, positions GPS possibles :\n  " + "\n  ".join(problemes))
+    # les fichiers non publiés (positions) : le contrôle doit les détecter, et ils ne doivent pas être dans dest
+    for nom in sorted(NON_PUBLIES):
+        if (out / nom).exists():
+            n_pb = len(controle_positions([out / nom], g["lat"], g["lon"]))
+            if n_pb == 0:
+                raise SystemExit(f"Contrôle des positions inopérant : aucune position trouvée dans {nom}")
+            print(f"Non publié : {nom} (le contrôle y trouve {n_pb} positions GPS, comme attendu)")
+        if (dest / nom).exists():
+            raise SystemExit(f"{nom} (positions GPS) est présent dans {dest} : à retirer à la main")
     dest.mkdir(parents=True, exist_ok=True)
     for p in fichiers:
         shutil.copy2(p, dest / p.name)
@@ -1226,6 +1301,7 @@ def main():
     R["2"] = fig_2(c04, out)
     R["5"] = fig_5(c04, out)
     R["6"] = fig_6(c04, out)
+    R["TS"] = trajet_par_seconde(c04, out, R["6"])
     R["VR"] = verif_ralenti(c04, c26, out)
     R["PF"] = pic_freinage_axes(c04, R["2"], R["6"])
     # comparaison au document du 20/12
