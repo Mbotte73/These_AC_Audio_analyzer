@@ -4,7 +4,7 @@
 
 Une commande, depuis la racine du dépôt :
   analyse/.venv/Scripts/python.exe outils/depouillement/figures_these.py
-Options : --d2611 Data/2026-11-26_ambulance --d0412 Data/2026-12-04 --roles analyse/roles.json
+Options : --d2611 Data/2026-11-26_ambulance --d0412 Data/2026-12-04 --roles outils/depouillement/roles/2026-11-26.json
           --sortie analyse/figures_these --recalculer (ignore le cache des calculs longs)
 
 Data/ n'est que lu. Les calculs reprennent les fonctions de la chaîne (depouillement.py :
@@ -913,7 +913,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--d2611", type=Path, default=racine / "Data/2026-11-26_ambulance")
     ap.add_argument("--d0412", type=Path, default=racine / "Data/2026-12-04")
-    ap.add_argument("--roles", type=Path, default=racine / "analyse/roles.json")
+    ap.add_argument("--roles", type=Path, default=racine / "outils/depouillement/roles/2026-11-26.json")
     ap.add_argument("--sortie", type=Path, default=racine / "analyse/figures_these")
     ap.add_argument("--recalculer", action="store_true")
     a = ap.parse_args()

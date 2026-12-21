@@ -18,7 +18,7 @@ phyphox enregistree par un autre telephone, sans le son.
 Usage :
   python vibrations_gps.py --accel ACC.zip --gps GPS.zip --sortie DOSSIER
          [--axe-vertical z] [--exclure-gps-s 180]
-         [--ref-donnees Data/2026-11-26_ambulance --ref-analyse analyse --ref-roles analyse/roles.json]
+         [--ref-donnees Data/2026-11-26_ambulance --ref-analyse analyse --ref-roles outils/depouillement/roles/2026-11-26.json]
 """
 from __future__ import annotations
 

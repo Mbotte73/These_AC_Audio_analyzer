@@ -10,7 +10,7 @@ l'analyseur (style_analyseur.py). Sorties : <sortie>/qualite.json et
 Prerequis : depouillement.py (audio_intermediaire.npz, resultats.json) et
 bande_fine.py (bande_fine.npz) deja executes dans le dossier d'analyse.
 
-Usage : python qualite.py --donnees Data/2026-11-26_ambulance --analyse analyse --sortie analyse/rapport --config analyse/roles.json
+Usage : python qualite.py --donnees Data/2026-11-26_ambulance --analyse analyse --sortie analyse/rapport --config outils/depouillement/roles/2026-11-26.json
 """
 import argparse
 import json

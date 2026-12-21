@@ -13,7 +13,7 @@ de l'analyseur. Complement des courbes de l'onglet Exposition patient.
 
 Usage :
   python barres_bandes.py --analyse analyse --donnees Data/2026-11-26_ambulance
-                          --config analyse/roles.json --sortie DOSSIER [--suffixe _2611]"""
+                          --config outils/depouillement/roles/2026-11-26.json --sortie DOSSIER [--suffixe _2611]"""
 from __future__ import annotations
 
 import argparse

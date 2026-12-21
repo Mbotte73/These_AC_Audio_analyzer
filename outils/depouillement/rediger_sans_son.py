@@ -290,7 +290,7 @@ def main():
     w("- Scripts : `outils/depouillement/vibrations_gps.py`, `controle_audio_court.py`, `rediger_sans_son.py` (non commités).\n")
     w("```\npython outils/depouillement/vibrations_gps.py --accel \"analyse/2026-12-04/brut/Accélération (sans g) 2026-12-04 11-36-59.zip\" "
       "--gps \"analyse/2026-12-04/brut/Localisation (GPS) 2026-12-04 11-29-13.zip\" --sortie analyse/2026-12-04/vibrations --axe-vertical z "
-      "--exclure-gps-s 180 --ref-donnees Data/2026-11-26_ambulance --ref-analyse analyse --ref-roles analyse/roles.json\n"
+      "--exclure-gps-s 180 --ref-donnees Data/2026-11-26_ambulance --ref-analyse analyse --ref-roles outils/depouillement/roles/2026-11-26.json\n"
       "python outils/depouillement/controle_audio_court.py analyse/2026-12-04/brut/115616.WAV analyse/2026-12-04/audio_115616 --cal-de analyse/2026-12-04/brut/120307.TXT\n"
       "python outils/depouillement/controle_audio_court.py analyse/2026-12-04/brut/123205.WAV analyse/2026-12-04/audio_123205\n"
       "python outils/depouillement/rediger_sans_son.py --analyse analyse/2026-12-04 --brut analyse/2026-12-04/brut --txt-principal analyse/2026-12-04/brut/120307.TXT\n```")

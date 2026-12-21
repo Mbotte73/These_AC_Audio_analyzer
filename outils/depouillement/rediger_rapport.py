@@ -6,11 +6,11 @@ a partir des resultats deja calcules :
   analyse/resultats.json, analyse/audio_intermediaire.npz   (depouillement.py)
   analyse/rapport/qualite.json, analyse/rapport/figures/py_*  (qualite.py)
   analyse/rapport/figures/analyseur_*                      (figures_analyseur.js)
-  analyse/roles.json                                         (fiche de mesure)
+  outils/depouillement/roles/2026-11-26.json                 (fiche de mesure)
 Toutes les valeurs citees sont lues dans ces fichiers ; les textes
 d'interpretation sont marques [Interprétation].
 
-Usage : python rediger_rapport.py --donnees Data/2026-11-26_ambulance --analyse analyse --config analyse/roles.json
+Usage : python rediger_rapport.py --donnees Data/2026-11-26_ambulance --analyse analyse --config outils/depouillement/roles/2026-11-26.json
 """
 import argparse
 import base64
