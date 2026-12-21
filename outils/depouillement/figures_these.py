@@ -417,6 +417,68 @@ def fig_4(c, out):
                 min_6_25=min(sel), max_6_25=max(sel))
 
 
+def ponderation_a_2611(c, out, cache, recalculer):
+    """LAeq de la voie 0 en roulage (26/11) : filtre IIR de dsp.js contre pondération A analytique (IEC 61672)
+    appliquée à la DSP. Pour isoler l'effet de la pondération, les deux calculs fréquentiels partent de la même
+    DSP moyenne (Welch de la chaîne, SANS correction micro, comme le LAeq temporel) multipliée par |H_HP20(f)|² :
+      - L_dsp_iir : × |H_A,IIR(f)|² (réponse du filtre de dsp.js) : contrôle de méthode, doit redonner le LAeq temporel ;
+      - L_dsp_analytique : × 10^(A(f)/10) (formule analytique) ;
+    écart dû au filtre = L_dsp_analytique − L_dsp_iir. Le filtre n'est pas modifié."""
+    s0, s1 = c["ev"]["debut_roulage"], c["au"]["nsec"]
+    fcache = cache / f"2611_dsp_voie0_roulage_{cle_cache(c['wav'])}_{s0}_{s1}.npz"
+    if fcache.exists() and not recalculer:
+        z = np.load(fcache)
+        f, P = z["f"], z["P"]
+    else:
+        print("26/11 : DSP de la voie 0 en roulage, pleine bande (pondération A analytique) ...")
+        ps = passe_stft(c["wav"], c["txt"], voies_psd=[0], fmax_psd=22050.0)
+        f = ps["freqs"]
+        m = slice(s0, min(s1, ps["nsec"]))
+        # moyenne des trames du roulage (passe_stft a divisé chaque seconde par son nombre de trames)
+        Pc = (ps["psd"][m, 0] * ps["cpt"][m, None]).sum(0) / ps["cpt"][m].sum()
+        P = Pc / 10 ** (-dp.correction_micro_db(f) / 10)              # correction micro retirée
+        np.savez_compressed(fcache, f=f, P=P)
+    fs = c["au"]["fs"]
+    df = f[1] - f[0]
+    pr = c["au"]["prefs"][0]
+    hp2 = np.abs(signal.freqz(dp.B_HP20, dp.A_HP20, worN=f, fs=fs)[1]) ** 2
+    a_iir2 = np.abs(signal.freqz(dp.B_A, dp.A_A, worN=f, fs=fs)[1]) ** 2
+    a_ana2 = 10 ** (dp.ponderation_db(f, "A") / 10)
+    L = lambda w: float(dp.db((P * w).sum() * df, pr))  # noqa: E731
+    la_temps = float(dp.db(c["au"]["secA"][s0:s1, 0].mean(), pr))
+    res = dict(s0=s0, s1=s1, la_temporel=la_temps, la_dsp_iir=L(hp2 * a_iir2), la_dsp_analytique=L(hp2 * a_ana2),
+               la_dsp_analytique_sans_hp=L(a_ana2), lz_dsp=L(np.ones_like(f)), lz_dsp_hp=L(hp2))
+    res["ecart_filtre_dB"] = res["la_dsp_analytique"] - res["la_dsp_iir"]
+    res["ecart_methode_dB"] = res["la_dsp_iir"] - la_temps
+    # écart du filtre aux fréquences citées, et contribution des bandes à l'écart
+    res["ecart_courbe"] = {fq: float(10 * np.log10(np.abs(signal.freqz(dp.B_A, dp.A_A, worN=[fq], fs=fs)[1][0]) ** 2)
+                                     - dp.ponderation_db(fq, "A")) for fq in (20.0, 100.0, 1000.0, 10000.0, 16000.0)}
+    e_iir, e_ana = P * hp2 * a_iir2 * df, P * hp2 * a_ana2 * df
+    res["contrib"] = []
+    for fa, fb in ((0, 50), (50, 200), (200, 1000), (1000, 5000), (5000, 10000), (10000, fs / 2 + 1)):
+        m_ = (f >= fa) & (f < fb)
+        res["contrib"].append((fa, fb, float(100 * e_iir[m_].sum() / e_iir.sum()), float(100 * (e_ana[m_].sum() - e_iir[m_].sum()) / e_iir.sum())))
+    ecrire_csv(out / "ponderation_A_iir_analytique_voie0_roulage_2611.csv", ["grandeur", "valeur_dB"],
+               [("LAeq temporel (HP 20 Hz + A IIR, dsp.js)", la_temps), ("LAeq DSP x |HP20|^2 x |A IIR|^2", res["la_dsp_iir"]),
+                ("LAeq DSP x |HP20|^2 x A analytique", res["la_dsp_analytique"]), ("LAeq DSP x A analytique (sans HP 20 Hz)", res["la_dsp_analytique_sans_hp"]),
+                ("ecart du filtre IIR (analytique - IIR)", res["ecart_filtre_dB"]), ("ecart de methode (DSP IIR - temporel)", res["ecart_methode_dB"])],
+               [0, 3])
+    return res
+
+
+def reperes_2611(c, out):
+    """LAeq en roulage aux 4 positions (26/11), même définition que rediger_rapport (la_ph) : moyenne énergétique
+    des LAeq 1 s (HP 20 Hz + A IIR) de debut_roulage à la fin du WAV."""
+    s0, s1 = c["ev"]["debut_roulage"], c["au"]["nsec"]
+    lignes = []
+    for k in range(c["au"]["secA"].shape[1]):
+        lignes.append((k, k + 1, c["roles"]["voies"].get(str(k), "?"), float(dp.db(c["au"]["secA"][s0:s1, k].mean(), c["au"]["prefs"][k])),
+                       float(dp.db(c["au"]["secA"][:s0, k].mean(), c["au"]["prefs"][k]))))
+    ecrire_csv(out / "laeq_roulage_4_positions_2611.csv", ["voie_txt", "micro", "position", "LAeq_roulage_dBA", "LAeq_arret_ralenti_dBA"],
+               lignes, [0, 0, 0, 1, 1])
+    return dict(s0=s0, s1=s1, lignes=lignes)
+
+
 def axes_2611(c, out):
     """a_w par axe des deux téléphones du 26/11 sur la plage commune (téléphones et WAV), par la fonction de la
     chaîne (qualite.iso_periode_commune, mêmes valeurs que le rapport du 26/11), décalages audio / téléphone
@@ -920,6 +982,22 @@ def ecrire_lisezmoi(out, R, comp):
       "énergétique des 4 voies et des secondes du pas ; a_v sur les secondes du pas ; valeur vide si moins de 5 s valides. Les rôles des "
       "4 voies du 04/12 ne sont pas renseignés : « 4 voies » = les 4 micros, quelle que soit leur position.\n")
 
+    PA, RP = R["PA"], R["RP"]
+    w("## Repères (chiffres de la thèse réunis ici)\n")
+    w(f"Roulage du 26/11 = secondes {RP['s0']} à {RP['s1']} du WAV 103711 ({(RP['s1'] - RP['s0']) / 60:.1f} min, définition au § « Définitions retenues »). "
+      "Niveaux : HP 20 Hz + pondération A IIR de `dsp.js`, moyenne énergétique des secondes, sans correction micro (comme l'analyseur).\n")
+    w(f"- **Part du roulage du 26/11 au-dessus de 60 dB(A) à la tête** (voie 0, LAeq 1 s) : **{B['au_dessus'][60]:.1f} %** du temps "
+      f"(au-dessus de 45 dB(A) : {B['au_dessus'][45]:.1f} % ; de 65 dB(A) : {B['au_dessus'][65]:.1f} %).")
+    w("- **LAeq en roulage aux 4 positions (26/11)** :\n")
+    w("| voie du TXT | micro | position | LAeq roulage (dB(A)) | LAeq arrêt, moteur au ralenti (dB(A)) |\n|---|---|---|---|---|")
+    for l in RP["lignes"]:
+        w(f"| {l[0]} | {l[1]} | {l[2]} | **{l[3]:.1f}** | {l[4]:.1f} |")
+    w("")
+    w(f"- Pondération A : utiliser la formule analytique au lieu du filtre IIR change le LAeq de la tête en roulage de "
+      f"**{PA['ecart_filtre_dB']:+.2f} dB** (détail plus bas).")
+    w(f"- Autres chiffres, détaillés plus bas : atténuation de la couveuse à l'octave 125 Hz {F3['o125'][3]:+.1f} dB ; écart de vibration "
+      f"verticale matelas − fond {F4['min_6_25']:.0f} à {F4['max_6_25']:.0f} dB (6,3-25 Hz) ; a_v du 04/12 : "
+      + ", ".join(f"{l[0]} {l[1]:.2f} m/s²" for l in F2["lignes"]) + ".\n")
     w("## Résultats à reprendre\n")
     w(f"**A. Tiers d'octave, tête du nouveau-né (voie 0), roulage du 26/11.** LAeq (IIR) = {A['la_iir']:.1f} dB(A) ; somme des tiers "
       f"d'octave A de 20 Hz à 10 kHz = {A['la_somme_bandes']:.1f} dB(A) (écart dû au passe-haut 20 Hz, à la correction micro et aux deux "
@@ -956,6 +1034,26 @@ def ecrire_lisezmoi(out, R, comp):
       f"par 10 km/h) ; r(a_v, vitesse) = {F6['r_av_vitesse']:.2f}, {F6['r_av_vitesse_sans_freinage']:.2f} sans la minute du freinage ; "
       f"r(a_v, LAeq) = {F6['r_av_LAeq']:.2f}. Ces r sont descriptifs : des minutes successives ne sont pas indépendantes.\n")
 
+    w("## Pondération A : filtre IIR de `dsp.js` contre courbe analytique IEC 61672\n")
+    ec = PA["ecart_courbe"]
+    w(f"Le filtre IIR (coefficients de `dsp.js`, fs = 44 100 Hz) s'écarte de la formule analytique de {ec[20.0]:+.2f} dB à 20 Hz, "
+      f"{ec[100.0]:+.3f} dB à 100 Hz, {ec[1000.0]:+.3f} dB à 1 kHz, {ec[10000.0]:+.2f} dB à 10 kHz, {ec[16000.0]:+.2f} dB à 16 kHz "
+      "(IIR − analytique). Effet sur le LAeq de la voie 0 en roulage du 26/11 (secondes "
+      f"{PA['s0']} à {PA['s1']}) ; les trois calculs fréquentiels partent de la même DSP moyenne (Welch de la chaîne, sans correction "
+      "micro) multipliée par la réponse du passe-haut 20 Hz, pour ne comparer que la pondération :\n")
+    w("| calcul | LAeq (dB(A)) |\n|---|---|")
+    w(f"| temporel : HP 20 Hz + A IIR (valeur de la thèse, = analyseur) | {PA['la_temporel']:.2f} |")
+    w(f"| DSP × réponse HP 20 Hz × réponse du filtre A IIR (contrôle de méthode) | {PA['la_dsp_iir']:.2f} |")
+    w(f"| DSP × réponse HP 20 Hz × pondération A analytique | {PA['la_dsp_analytique']:.2f} |")
+    w(f"| DSP × pondération A analytique, sans passe-haut | {PA['la_dsp_analytique_sans_hp']:.2f} |")
+    w("")
+    w(f"- **[Mesure]** Écart dû au filtre : **{PA['ecart_filtre_dB']:+.3f} dB** (analytique − IIR, même DSP). Le contrôle de méthode "
+      f"retrouve le LAeq temporel à {PA['ecart_methode_dB']:+.3f} dB près. Le passe-haut 20 Hz retire {PA['la_dsp_analytique_sans_hp'] - PA['la_dsp_analytique']:.3f} dB de plus.")
+    w("- Contribution des bandes (part de l'énergie A, filtre IIR ; écart d'énergie analytique − IIR en % de l'énergie totale) : "
+      + "; ".join(f"{fa:g}-{fb:g} Hz : {p_:.1f} %, {d_:+.3f} %" for fa, fb, p_, d_ in PA["contrib"]) + ".")
+    w("- **[Interprétation]** Les écarts de la courbe tombent là où le roulage a peu d'énergie pondérée A (sous 50 Hz et au-dessus de "
+      "5 kHz) : le filtre ne biaise pas les LAeq de la thèse au-delà de quelques centièmes de dB. Il compterait davantage pour un bruit "
+      "riche en très hautes fréquences (alarmes aiguës) ; dans ce cas, comparer aux tiers d'octave pondérés analytiquement. Filtre non modifié.\n")
     AX, PF = R["AX"], R["PF"]
     w("## Vibrations par axe : d'où vient le pic au freinage ?\n")
     w("a_w,k = racine de la moyenne de a_w² de l'axe k sur la période (Wd pour x et y, Wk pour z, k = 1) ; a_v = √(a_w,x² + a_w,y² + a_w,z²). "
@@ -1121,6 +1219,8 @@ def main():
     print("26/11 : synchronisation des téléphones et écart par tiers d'octave ...")
     R["4"] = fig_4(c26, out)
     R["AX"] = axes_2611(c26, out)
+    R["PA"] = ponderation_a_2611(c26, out, cache, a.recalculer)
+    R["RP"] = reperes_2611(c26, out)
     c04 = calc_0412(a.d0412, cache, a.recalculer)
     R["c04"] = c04
     R["2"] = fig_2(c04, out)

@@ -1,6 +1,6 @@
 # Données des figures de thèse (`analyse/figures_these/`)
 
-Produit le 21/12/2026 13:38 par `outils/depouillement/figures_these.py` (une commande, depuis la racine du dépôt) :
+Produit le 21/12/2026 13:41 par `outils/depouillement/figures_these.py` (une commande, depuis la racine du dépôt) :
 
 ```
 analyse/.venv/Scripts/python.exe outils/depouillement/figures_these.py
@@ -27,6 +27,23 @@ Les CSV et ce LISEZMOI sont recopiés, à chaque exécution, dans `outils/depoui
 - **Plage commune (04/12, figure 6)** : intersection du son (120307 + 123205), des points GPS gardés par `vibrations_gps` (180 premières secondes et sauts exclus) et de l'accéléromètre : 11:10:49 → 11:33:41. Minutes consécutives depuis le début ; minute gardée si au moins 30 s valides pour chaque grandeur. Minute du freinage = celle qui contient la plus forte décélération (vitesse GPS gardée lissée sur 3 s, comme `hyperlapse.freinage`) : 11:22:11, 2.2 m/s², de 99 à 26 km/h (extrêmes à ±15 s).
 
 - **Figure 5** : pas de 10 s depuis le START du Huawei ; vitesse = moyenne des points GPS bruts (sans sauts) du pas ; LAeq = moyenne énergétique des 4 voies et des secondes du pas ; a_v sur les secondes du pas ; valeur vide si moins de 5 s valides. Les rôles des 4 voies du 04/12 ne sont pas renseignés : « 4 voies » = les 4 micros, quelle que soit leur position.
+
+## Repères (chiffres de la thèse réunis ici)
+
+Roulage du 26/11 = secondes 286 à 1459 du WAV 103711 (19.6 min, définition au § « Définitions retenues »). Niveaux : HP 20 Hz + pondération A IIR de `dsp.js`, moyenne énergétique des secondes, sans correction micro (comme l'analyseur).
+
+- **Part du roulage du 26/11 au-dessus de 60 dB(A) à la tête** (voie 0, LAeq 1 s) : **90.9 %** du temps (au-dessus de 45 dB(A) : 100.0 % ; de 65 dB(A) : 71.3 %).
+- **LAeq en roulage aux 4 positions (26/11)** :
+
+| voie du TXT | micro | position | LAeq roulage (dB(A)) | LAeq arrêt, moteur au ralenti (dB(A)) |
+|---|---|---|---|---|
+| 0 | 1 | micro 1, dans la couveuse, sur le matelas à gel, à hauteur de la tête | **68.9** | 60.3 |
+| 1 | 2 | micro 2, hors couveuse, même hauteur que le micro 1 | **74.5** | 65.1 |
+| 2 | 3 | micro 3, milieu de la cabine, au sol | **76.5** | 60.5 |
+| 3 | 4 | micro 4, côté opposé au patient, au sol | **76.9** | 62.0 |
+
+- Pondération A : utiliser la formule analytique au lieu du filtre IIR change le LAeq de la tête en roulage de **+0.01 dB** (détail plus bas).
+- Autres chiffres, détaillés plus bas : atténuation de la couveuse à l'octave 125 Hz -6.7 dB ; écart de vibration verticale matelas − fond 4 à 9 dB (6,3-25 Hz) ; a_v du 04/12 : arret_avant_depart 0.42 m/s², route_moins_de_90 0.76 m/s², autoroute_90_et_plus 0.70 m/s², freinage_ou_acceleration_forte 1.10 m/s².
 
 ## Résultats à reprendre
 
@@ -63,6 +80,21 @@ Retenu dans le CSV : points bruts sans sauts, lissage sur 3 points : ils couvren
 **5. Trajet du 04/12, pas de 10 s** : 195 pas ; LAeq à l'arrêt = 63.3 dB(A) en moyenne énergétique des pas, médiane des pas 51.1 dB(A) (activité à bord jusqu'à 11:06) ; à 90 km/h et plus ≈ 73.4 dB(A).
 
 **6. Par minute, 04/12** : 23 minutes ; r(LAeq, vitesse) = 0.78 (pente 0.69 dB(A) par 10 km/h) ; r(a_v, vitesse) = -0.35, -0.04 sans la minute du freinage ; r(a_v, LAeq) = -0.00. Ces r sont descriptifs : des minutes successives ne sont pas indépendantes.
+
+## Pondération A : filtre IIR de `dsp.js` contre courbe analytique IEC 61672
+
+Le filtre IIR (coefficients de `dsp.js`, fs = 44 100 Hz) s'écarte de la formule analytique de -3.05 dB à 20 Hz, -0.001 dB à 100 Hz, +0.005 dB à 1 kHz, -1.50 dB à 10 kHz, -8.53 dB à 16 kHz (IIR − analytique). Effet sur le LAeq de la voie 0 en roulage du 26/11 (secondes 286 à 1459) ; les trois calculs fréquentiels partent de la même DSP moyenne (Welch de la chaîne, sans correction micro) multipliée par la réponse du passe-haut 20 Hz, pour ne comparer que la pondération :
+
+| calcul | LAeq (dB(A)) |
+|---|---|
+| temporel : HP 20 Hz + A IIR (valeur de la thèse, = analyseur) | 68.86 |
+| DSP × réponse HP 20 Hz × réponse du filtre A IIR (contrôle de méthode) | 68.87 |
+| DSP × réponse HP 20 Hz × pondération A analytique | 68.88 |
+| DSP × pondération A analytique, sans passe-haut | 68.90 |
+
+- **[Mesure]** Écart dû au filtre : **+0.012 dB** (analytique − IIR, même DSP). Le contrôle de méthode retrouve le LAeq temporel à +0.004 dB près. Le passe-haut 20 Hz retire 0.018 dB de plus.
+- Contribution des bandes (part de l'énergie A, filtre IIR ; écart d'énergie analytique − IIR en % de l'énergie totale) : 0-50 Hz : 1.3 %, +0.174 %; 50-200 Hz : 53.4 %, +0.016 %; 200-1000 Hz : 40.6 %, -0.025 %; 1000-5000 Hz : 4.1 %, +0.006 %; 5000-10000 Hz : 0.5 %, +0.047 %; 10000-22051 Hz : 0.1 %, +0.068 %.
+- **[Interprétation]** Les écarts de la courbe tombent là où le roulage a peu d'énergie pondérée A (sous 50 Hz et au-dessus de 5 kHz) : le filtre ne biaise pas les LAeq de la thèse au-delà de quelques centièmes de dB. Il compterait davantage pour un bruit riche en très hautes fréquences (alarmes aiguës) ; dans ce cas, comparer aux tiers d'octave pondérés analytiquement. Filtre non modifié.
 
 ## Vibrations par axe : d'où vient le pic au freinage ?
 
@@ -148,6 +180,8 @@ Fichier complet : `comparaison_document_20-12.csv`. Écart relatif = (recalculé
 - `fig6_par_minute_0412.csv`
 - `figA_tiers_octave_voie0_roulage_2611.csv`
 - `figB_depassement_LAeq1s_voie0_roulage_2611.csv`
+- `laeq_roulage_4_positions_2611.csv`
+- `ponderation_A_iir_analytique_voie0_roulage_2611.csv`
 - `fig2_av_par_situation_0412.png`
 - `fig3_attenuation_2611.png`
 - `fig4_ecart_vibration_verticale_matelas_2611.png`

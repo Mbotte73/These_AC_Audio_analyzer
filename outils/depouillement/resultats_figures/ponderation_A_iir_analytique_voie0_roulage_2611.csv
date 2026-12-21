@@ -1,0 +1,7 @@
+grandeur,valeur_dB
+"LAeq temporel (HP 20 Hz + A IIR, dsp.js)",68.865
+LAeq DSP x |HP20|^2 x |A IIR|^2,68.869
+LAeq DSP x |HP20|^2 x A analytique,68.881
+LAeq DSP x A analytique (sans HP 20 Hz),68.900
+ecart du filtre IIR (analytique - IIR),0.012
+ecart de methode (DSP IIR - temporel),0.004

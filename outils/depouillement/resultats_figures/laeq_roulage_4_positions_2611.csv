@@ -1,0 +1,5 @@
+voie_txt,micro,position,LAeq_roulage_dBA,LAeq_arret_ralenti_dBA
+0,1,"micro 1, dans la couveuse, sur le matelas à gel, à hauteur de la tête",68.9,60.3
+1,2,"micro 2, hors couveuse, même hauteur que le micro 1",74.5,65.1
+2,3,"micro 3, milieu de la cabine, au sol",76.5,60.5
+3,4,"micro 4, côté opposé au patient, au sol",76.9,62.0
