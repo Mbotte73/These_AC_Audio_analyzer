@@ -161,3 +161,92 @@ bandes ne portent que 1,3 % et 0,6 % de l'énergie pondérée A.
   axes ne sont que dans le CSV et le LISEZMOI).
 - `figures_these.py` a tourné avec le cache des calculs audio longs (clé = taille et date des WAV, inchangés), pas avec
   `--recalculer`. La nouvelle DSP pleine bande du point 4 a été calculée sur le WAV.
+
+## Vidéo, 21/12
+
+Hyperlapse « vue de la route » du trajet du 04/12, terminé. Les commits sont sur `outils/depouillement` et poussés :
+- `8989c89` : trajectoire par seconde ;
+- `385901e` : phrases des rapports ;
+- `3816587` : `outils/video/` ;
+- le commit de cette section.
+
+### Ce qui a été fait
+
+1. **Source unique des valeurs affichées.**
+   - `figures_these.py` écrit `analyse/figures_these/trajet_par_seconde_these.csv`, une ligne par seconde, heure Huawei :
+     - vitesse GPS ;
+     - LAeq 1 s des 4 voies (moyenne énergétique) ;
+     - a_v 1 s ;
+     - repères de l'arrêt et du plus fort freinage ;
+     - positions.
+   - Le recalage est le même que pour la figure 5 : WAV recalé segment par segment, 123205 raccordé par les TXT, GPS + 391.3 s.
+   - Les secondes sont sur la grille de la figure 5. En regroupant les lignes par 10, on retrouve les 195 pas de la figure 5 à l'arrondi du CSV près.
+   - Le fichier contient des positions. Il est exclu de la publication (`NON_PUBLIES`). À chaque exécution, le contrôle vérifie qu'il y trouve bien des positions (3 362) et que le fichier est absent de `resultats_figures/`.
+   - Les autres CSV publiés sont identiques octet pour octet.
+2. **Incrustations** (`hyperlapse_30s.py`), toutes lues dans ce fichier :
+   - heure ;
+   - « × 55 » ;
+   - vitesse en km/h ;
+   - « Bruit dans la cellule, moyenne des 4 micros » en dB(A) sur 10 s ;
+   - « Vibrations a_v » en m/s² sur 10 s ;
+   - mini-carte ;
+   - repère discret « plus fort freinage » (11:22:11), sous le panneau pendant ±25 s, plus un point orange sur la carte.
+
+   Point décimal et unités partout.
+3. **Plage** : de 11:08:06.2 à 11:33:41.8 (fin du son). 700 images de route + 50 de carton = 30 s. Pas de 2.194 s, facteur **54.84** (affiché × 55).
+   Les choix validés sont inchangés : photos plates, exceptions du début, cadres, flou, stabilisation, couleurs, carton.
+   Un ajout : 2 sous-vues de 11:12:36–37 n'avaient aucune photo plate à 250 m. Elles prennent la photo de la sous-vue suivante (à 254 et 273 m).
+   Sans cela, une image grise serait apparue en plein trajet.
+4. **Rendu complet et contrôle** : `controle_video.md`, détaillé plus bas.
+5. **LISEZMOI et crédits** : `video_finale/LISEZMOI.md` et `photos_utilisees.csv` (1 391 photos) sont réécrits pour la version finale.
+   - Licence de la vidéo : CC BY-SA 4.0.
+   - Le carton et le LISEZMOI citent Panoramax, les auteurs et le Grand Lyon (Licence Ouverte 2.0, Etalab).
+6. **Code versionné dans `outils/video/`.**
+   - Une commande : `analyse/.venv/Scripts/python.exe outils/video/regenerer_video.py`.
+   - Les modules communs sont copiés depuis `analyse/` ; seuls les chemins changent (`chemins.py`).
+   - `credits_photos.csv` donne les crédits par auteur, date et licence, sans identifiant de photo ni position.
+   - Le contrôle des positions sur les fichiers versionnés ne trouve rien : nombres du code, mots et nombres du LISEZMOI et des crédits, comparés à la trace et aux 1 391 positions de photos.
+   - **La commande a été lancée de bout en bout : 4 min 51 s avec les caches. Elle redonne le même MP4 octet pour octet (même SHA-256).**
+7. **Rapports générés** : deux phrases corrigées.
+   - 26/11 : « exporté 2 fois (09:57:32, 09:59:18 ; le premier, contenu dans le second, rangé dans `doublons/`), archives identiques ». Cela concorde avec la check-list.
+   - 04/12 : 120307.WAV « n'était pas dans le premier téléchargement ; il a été reçu ensuite ». L'option `--wav-principal` ajoute cette mention.
+   - Les deux rapports ont été régénérés. J'ai comparé tous les nombres avant et après : seul change le nombre d'exports GPS (1 → 2, avec l'heure du premier). Ailleurs, il ne s'ajoute qu'un chemin de fichier et le hash du commit.
+
+### Résultat
+
+- **MP4** : `analyse/2026-12-04/video_finale/hyperlapse_route_4-12_30s.mp4`.
+  - 31 816 745 octets (31.8 Mo) ; 30 s ; 1280 × 720 ; 25 i/s ; H.264 ; sans son.
+  - Copie : `C:\Users\marlo\Desktop\hyperlapse_route_4-12_30s.mp4` (même hash).
+- **Durée et facteur finaux** : 30 s (28 s de route + 2 s de carton), facteur 54.84 (× 55).
+
+### Résultats du contrôle (`controle_video.md`)
+
+| Image | Heure affichée | Vitesse | Bruit | Vibrations | Écart à la figure 5 (dB ; m/s²) |
+| --- | --- | --- | --- | --- | --- |
+| Départ (n° 28) | 11:09:08 | 2 km/h | 49.6 dB(A) | 0.34 m/s² | +0.03 ; +0.000 |
+| Départ + 2 min (n° 83) | 11:11:09 | 65 km/h | 68.3 dB(A) | 0.61 m/s² | +0.12 ; +0.012 |
+| Plus fort freinage (n° 385) | 11:22:11 | 42 km/h | 72.5 dB(A) | 1.52 m/s² | +0.21 ; **+0.228** |
+| Autoroute stable, 11:23:49–11:24:49 (n° 443) | 11:24:19 | 130 km/h | 74.3 dB(A) | 0.78 m/s² | +0.04 ; −0.000 |
+| Dernière avant le carton (n° 699) | 11:33:40 | 127 km/h | 75.1 dB(A) | 0.48 m/s² | +0.02 ; +0.029 |
+
+- **Affiché = recalculé** indépendamment depuis le trajet par seconde, sur les 5 images. J'ai aussi vérifié à l'œil les textes des images extraites du MP4.
+- **Même calcul que la vidéo aux 195 centres de pas de la figure 5** : écarts maximaux de 0.049 km/h, 0.050 dB et 0.0005 m/s². C'est l'arrondi du CSV de la figure 5. Les pas vides sont les mêmes.
+- **Pic de vibrations et creux de vitesse** :
+  - dans la vidéo, vibrations maximales à 11:22:14 (1.73 m/s², le maximum de toute la vidéo) et vitesse minimale à 11:22:16 (32.8 km/h) : une image d'écart ;
+  - dans la figure 5, les deux tombent sur le même pas (11:22:18).
+  - Conforme.
+- **Écart à la figure 5** : 4 images sur 5 sont dans la tolérance (< 1 dB et < 0.05 m/s²).
+
+### Ce qui a échoué ou reste imparfait
+
+- **Image du freinage hors tolérance** par rapport à la figure 5 : +0.228 m/s², −13.3 km/h.
+  - Ce n'est pas une erreur de calcul. La vidéo moyenne les 10 s centrées sur l'image ; la figure 5 a des pas fixes, ici décalés de 3.1 s, en plein freinage, où a_v et la vitesse changent vite.
+  - Le contrôle exact (même calcul aux centres des pas) passe.
+- **Premier lancement du contrôle** : erreur de ffmpeg 9, qui ne connaît plus `-vsync`. Corrigé (`-fps_mode passthrough`) avant le commit.
+- **Téléchargement** des 288 photos absentes du cache : 17 min, avec 10 refus HTTP 429 de Panoramax. Ils ont été réessayés avec succès : les 1 372 photos plates sont lisibles.
+- **Défauts visuels non corrigés**, car ce sont des choix validés :
+  - traînées en haut de certaines images (bords répétés par l'alignement et la stabilisation, visibles sur l'image 699) ;
+  - photo d'un giratoire avec un parapet au premier plan au moment du freinage ;
+  - 494 images sur 700 sans flou de mouvement, faute d'alignement accepté. Proportion proche de l'essai validé : 152/200.
+- `controle_video.md` contient un § 4 de vérification à l'œil, ajouté à la main. Une régénération l'efface : il faut le recopier.
+- Les essais précédents (`*_plates*`, `*_30s*`) et les scripts d'origine dans `analyse/2026-12-04/` sont conservés, non modifiés.
