@@ -8,6 +8,10 @@ vibrations_gps.py et controle_audio_court.py ; n'ecrit que dans --analyse.
 Usage :
   python rediger_sans_son.py --analyse analyse/2026-12-04 --brut analyse/2026-12-04/brut
          --txt-principal analyse/2026-12-04/brut/120307.TXT [--wavs-courts 115616,123205]
+         [--wav-principal Data/2026-12-04/audio/120307.WAV]
+--wav-principal : WAV principal arrive apres le premier telechargement. S'il existe, le document
+le dit (au lieu d'ecrire qu'il manque) ; les valeurs calculees ne changent pas : elles restent
+celles « sans le son ».
 """
 from __future__ import annotations
 
@@ -45,11 +49,14 @@ def main():
     ap.add_argument("--brut", type=Path, required=True)
     ap.add_argument("--txt-principal", type=Path)
     ap.add_argument("--wavs-courts", default="115616,123205")
+    ap.add_argument("--wav-principal", type=Path, help="WAV principal arrive apres coup (ex. Data/2026-12-04/audio/120307.WAV)")
     a = ap.parse_args()
     out = a.analyse
     R = json.loads((out / "vibrations" / "resultats_vibrations.json").read_text(encoding="utf-8"))
     courts = {n: json.loads((out / f"audio_{n}" / "controle.json").read_text(encoding="utf-8")) for n in a.wavs_courts.split(",")}
     txt_p = dp.lire_txt(a.txt_principal) if a.txt_principal else None
+    wav_arrive = bool(a.wav_principal and a.wav_principal.exists())
+    nom_wav = a.wav_principal.name if a.wav_principal else (a.txt_principal.stem + ".WAV" if a.txt_principal else "WAV principal")
     ac, gp, rc, com = R["accel"], R["gps"], R["recalage"], R["commun"]
     d = rc["decalage_s"]
     exports_acc = sorted(p for p in a.brut.glob("*.zip") if "GPS" not in p.name)
@@ -66,9 +73,15 @@ def main():
     L = []
     w = L.append
     w("# Campagne du 4/12/2026 : résultats sans le son\n")
-    w("> Le WAV de la mesure principale, `120307.WAV`, n'est pas dans le téléchargement. Ce document réunit ce qui se calcule sans lui. "
-      "Le rapport complet (`rapport.html`) sera écrit quand le WAV sera disponible. **[Mesure]** = valeur calculée à partir des fichiers ; "
-      "**[Interprétation]** = hypothèse à confirmer.\n")
+    if wav_arrive:
+        w(f"> Le WAV de la mesure principale, `{nom_wav}`, n'était pas dans le premier téléchargement ; il a été reçu ensuite "
+          f"(`{a.wav_principal.as_posix()}`). Ce document réunit ce qui se calcule sans lui et n'a pas été refait avec le son : "
+          "le recalage du WAV est dans `analyse/2026-12-04/recalage/`, les résultats avec le son dans `analyse/figures_these/` "
+          "(`figures_these.py`). **[Mesure]** = valeur calculée à partir des fichiers ; **[Interprétation]** = hypothèse à confirmer.\n")
+    else:
+        w(f"> Le WAV de la mesure principale, `{nom_wav}`, n'est pas dans le téléchargement. Ce document réunit ce qui se calcule sans lui. "
+          "Le rapport complet (`rapport.html`) sera écrit quand le WAV sera disponible. **[Mesure]** = valeur calculée à partir des fichiers ; "
+          "**[Interprétation]** = hypothèse à confirmer.\n")
     w("**Configuration non renseignée** : position du Huawei, présence d'un brancard, mannequin, rôle des voies, fiche de trajet, clap. "
       "Le dossier du ZIP s'appelle « Mesure ambulance brancard - 4_12 ». Axe vertical retenu pour le Huawei : **z**, seule valeur indiquée "
       "(le contrôle du § 3.2 va dans le même sens).\n")
@@ -80,7 +93,8 @@ def main():
     c1, c2 = courts.get("115616"), courts.get("123205")
     ecart_nom = (txt_p["debut"] - txt_p["debut_nom"]).total_seconds() if txt_p else None
     w(f"| **Teensy 4.1 + 2 PCM1808** | En partie | `115616.WAV` : 4 voies, 44 100 Hz, 16 bits, {f_(c1['duree_s'], 2)} s, **sans TXT** ; "
-      f"`120307.TXT` : {f_(txt_p['duree_s'], 3) if txt_p else '—'} s annoncées, **WAV absent** du téléchargement ; "
+      f"`120307.TXT` : {f_(txt_p['duree_s'], 3) if txt_p else '—'} s annoncées, "
+      f"{'WAV absent du premier téléchargement, reçu ensuite' if wav_arrive else '**WAV absent** du téléchargement'} ; "
       f"`123205.WAV` + TXT : {f_(c2['duree_s'], 2)} s | "
       f"Heure du TXT = heure de **fin** (ancien firmware). 120307 : nom {txt_p['debut_nom'].strftime('%H:%M:%S')}, fin − durée = "
       f"{txt_p['debut'].strftime('%H:%M:%S')},{txt_p['debut'].microsecond // 100000} → **{f_(ecart_nom)} s d'écart** (123205 : "
@@ -183,7 +197,7 @@ def main():
       "comme au 26/11 : cela est compatible avec z vertical. Les gains inférieurs à 1 et la part de l'accélération latérale sur z "
       "peuvent venir du capteur « accélération linéaire » d'Android, qui estime et retire la gravité en continu, ou d'une inclinaison du support. "
       "Ces données ne permettent pas de trancher.")
-    w(f"- **[Mesure]** Teensy : son écart ne peut pas être calculé sans `120307.WAV`. Sur l'horloge du Xiaomi, les START des deux téléphones sont "
+    w(f"- **[Mesure]** Teensy : {'son écart n’est pas calculé dans ce document (il demande le son : voir `recalage/`)' if wav_arrive else 'son écart ne peut pas être calculé sans `120307.WAV`'}. Sur l'horloge du Xiaomi, les START des deux téléphones sont "
       f"séparés de {f_(abs(ecart_start), 1)} s.\n")
     w("![Recalage](vibrations/figures/py_recalage_gps.png)\n")
     w("*Figure 2. R² selon le décalage testé, puis accélérations longitudinale et latérale du GPS et axes y et x du Huawei recalé.*\n")
@@ -293,7 +307,8 @@ def main():
       "--exclure-gps-s 180 --ref-donnees Data/2026-11-26_ambulance --ref-analyse analyse --ref-roles outils/depouillement/roles/2026-11-26.json\n"
       "python outils/depouillement/controle_audio_court.py analyse/2026-12-04/brut/115616.WAV analyse/2026-12-04/audio_115616 --cal-de analyse/2026-12-04/brut/120307.TXT\n"
       "python outils/depouillement/controle_audio_court.py analyse/2026-12-04/brut/123205.WAV analyse/2026-12-04/audio_123205\n"
-      "python outils/depouillement/rediger_sans_son.py --analyse analyse/2026-12-04 --brut analyse/2026-12-04/brut --txt-principal analyse/2026-12-04/brut/120307.TXT\n```")
+      "python outils/depouillement/rediger_sans_son.py --analyse analyse/2026-12-04 --brut analyse/2026-12-04/brut --txt-principal analyse/2026-12-04/brut/120307.TXT"
+      + (f" --wav-principal {a.wav_principal.as_posix()}" if a.wav_principal else "") + "\n```")
 
     md = "\n".join(L) + "\n"
     (out / "resultats_sans_son.md").write_text(md, encoding="utf-8")

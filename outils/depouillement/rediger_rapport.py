@@ -73,6 +73,11 @@ def main():
     phs = {p.name: dp.lire_phyphox(p) for p in zips}
     accs = {p["device"].get("deviceModel"): p for p in phs.values() if any("acceleration" in e.lower() for e in p["entetes"])}
     gpss = [p for p in phs.values() if any("latitude" in e.lower() for e in p["entetes"])]
+    # exports GPS rangés dans doublons/ par ranger_donnees.py (export cumulatif contenu dans un export plus récent) :
+    # comptés dans le nombre d'exports et la comparaison des archives, pas dans l'analyse
+    gps_doublons = [ph for ph in (dp.lire_phyphox(z) for z in sorted((a.donnees / "doublons").rglob("*.zip")))
+                    if any("latitude" in e.lower() for e in ph["entetes"])]
+    gps_tous = gpss + gps_doublons
     redmi, huawei = accs["22011119UY"], accs["EML-L29"]
     ac_r, ac_h = dp.preparer_accel(redmi), dp.preparer_accel(huawei)
     voies = R["audio"]["voies"]
@@ -111,9 +116,12 @@ def main():
                 actif += nxt["t_sys"] - e["t_sys"]
     dernier_start = max(e["t_sys"] for e in ev_g if e["evenement"] == "START")
     exports = sorted(datetime.strptime(m.group(1), "%Y-%m-%d %H-%M-%S").replace(tzinfo=TZ)
-                     for p in gpss for m in [re.search(r"(\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2})", p["nom"])] if m)
+                     for p in gps_tous for m in [re.search(r"(\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2})", p["nom"])] if m)
     actif_fin = actif + (exports[-1].timestamp() - dernier_start)
-    gps_identiques = all(p["brut_time"] == gpss[0]["brut_time"] and p["brut_csv"] == gpss[0]["brut_csv"] for p in gpss)
+    gps_identiques = all(p["brut_time"] == gpss[0]["brut_time"] and p["brut_csv"] == gpss[0]["brut_csv"] for p in gps_tous)
+    nd = len(gps_doublons)
+    note_doublons = (f" ; le premier, contenu dans le second, rangé dans `doublons/`" if nd == 1 else
+                     f" ; {nd} exports contenus dans le dernier, rangés dans `doublons/`" if nd > 1 else "")
 
     # niveaux par phase
     nsec = npz["sec_A"].shape[0]
@@ -202,7 +210,8 @@ def main():
     w(f"| **Télécommande** (vert) | En partie | Pas de fichier propre. Les deux accéléromètres s'arrêtent à {f_(abs((fin_r - fin_h).total_seconds()), 1)} s d'écart ({h_(fin_h)}) | "
       f"Démarrages espacés de {f_(dec_rh, 1)} s ; pauses à {f_(abs(ph_wav - pr_wav), 1)} s d'écart ; le Teensy, démarré à la main, s'arrête {f_((fin_h - fin_wav_reel).total_seconds(), 0)} s avant les téléphones |")
     w(f"| **GPS** (bleu, {g['modele']}) | **Non** | ZIP : `Raw Data.csv` = en-tête seul (11 colonnes, 0 ligne) ; {len(ev_g)} événements START/PAUSE | "
-      f"0 position en {f_(actif_fin / 60, 1)} min d'acquisition active ; exporté {len(gpss)} fois en cours d'acquisition ({', '.join(h_(e) for e in exports)}), archives {'identiques' if gps_identiques else 'différentes'} |")
+      f"0 position en {f_(actif_fin / 60, 1)} min d'acquisition active ; exporté {len(gps_tous)} fois en cours d'acquisition ({', '.join(h_(e) for e in exports)}{note_doublons}), "
+      f"archives {'identiques' if gps_identiques else 'différentes'} |")
     w("\n### Anomalies, détail\n")
     w(f"1. **Heure du TXT écrite à l'arrêt.** **[Mesure]** Le firmware appelle `ecrireMetadonnees()` dans `arreterEnregistrement()` : "
       f"« Date et heure : {txt['fin'].strftime('%Y-%m-%d %H:%M:%S')} » est l'heure de fin. Le début s'en déduit : fin − {f_(txt['duree_s'], 3)} s = "
