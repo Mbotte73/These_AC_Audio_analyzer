@@ -1,0 +1,22 @@
+grandeur,valeur_document,valeur_recalculee,ecart_relatif_pct
+26/11 LAeq roulage voie 0 (dB(A)),68.900,68.865,-0.1
+26/11 durée de roulage (min),19.000,19.550,2.9
+26/11 atténuation octave 125 Hz (dB),-6.700,-6.657,0.6
+"26/11 atténuation tiers d'octave 125 Hz (dB, rapport du 10/12)",-8.000,-7.986,0.2
+"26/11 atténuation octave 500 Hz-8 kHz, min (dB)",10.000,9.955,-0.4
+"26/11 atténuation octave 500 Hz-8 kHz, max (dB)",13.000,12.718,-2.2
+"26/11 écart matelas 6-25 Hz, min (dB)",4.000,3.774,-5.7
+"26/11 écart matelas 6-25 Hz, max (dB)",9.000,8.652,-3.9
+26/11 durée commune téléphones (min),21.000,21.303,1.4
+04/12 a_v autoroute (m/s²),0.700,0.697,-0.4
+04/12 a_v freinage/accélération forte (m/s²),1.320,1.095,-17.0
+"04/12 a_v à l'arrêt avant départ (m/s², demande du 21/12)",0.440,0.416,-5.5
+"04/12 LAeq à l'arrêt, médiane des LAeq 1 s 4 voies (dB(A), doc ≈ 50)",50.000,48.634,-2.7
+"04/12 LAeq autoroute (dB(A), ≈)",74.000,73.438,-0.8
+04/12 minutes communes,23,23.000,0.0
+"04/12 r(LAeq, vitesse)",0.780,0.782,0.2
+04/12 pente LAeq (dB(A) par 10 km/h),0.700,0.687,-1.9
+"04/12 r(a_v, vitesse)",-0.350,-0.348,0.5
+"04/12 r(a_v, vitesse) sans freinage",-0.030,-0.035,-17.2
+"04/12 r(a_v, LAeq)",0.000,-0.001,
+04/12 vitesse après le gros freinage (km/h),26.000,26.172,0.7

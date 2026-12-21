@@ -6,6 +6,7 @@ Une commande, depuis la racine du dépôt :
   analyse/.venv/Scripts/python.exe outils/depouillement/figures_these.py
 Options : --d2611 Data/2026-11-26_ambulance --d0412 Data/2026-12-04 --roles outils/depouillement/roles/2026-11-26.json
           --sortie analyse/figures_these --recalculer (ignore le cache des calculs longs)
+          --publier outils/depouillement/resultats_figures (copie versionnée des CSV et du LISEZMOI)
 
 Data/ n'est que lu. Les calculs reprennent les fonctions de la chaîne (depouillement.py :
 analyser_audio, analyser_accel, inventaire, conventions de dsp.js / patient.js ;
@@ -16,6 +17,8 @@ secondes est énergétique (moyenne des carrés de pression), jamais arithmétiq
 
 Sorties (analyse/figures_these/) : figA_*, figB_*, fig2_* ... fig6_* (.csv et .png),
 verification_ralenti_0412.png, LISEZMOI.md, comparaison_document_20-12.csv, cache/.
+Étape finale : les CSV et le LISEZMOI.md sont copiés dans outils/depouillement/resultats_figures/
+(versionné), après contrôle qu'aucun ne contient de position GPS (controle_positions).
 """
 from __future__ import annotations
 
@@ -791,6 +794,9 @@ def ecrire_lisezmoi(out, R, comp):
     w("Données lues dans `Data/2026-11-26_ambulance` et `Data/2026-12-04` (jamais modifiées). Les calculs longs "
       "(audio) sont mis en cache dans `cache/` ; `--recalculer` les refait. CSV : séparateur virgule, point décimal, "
       "unités dans les noms de colonnes ; une cellule vide = valeur indisponible. PNG : figures de contrôle, pas de mise en page finale.\n")
+    w("Les CSV et ce LISEZMOI sont recopiés, à chaque exécution, dans `outils/depouillement/resultats_figures/` (versionné, lisible sur "
+      "GitHub), après un contrôle automatique : aucun fichier publié ne contient de position GPS. Les PNG et le cache restent dans "
+      "`analyse/figures_these/` (non versionné).\n")
     w("**Conventions** : celles de `depouillement.py` (= `dsp.js`, `patient.js`). Pression = int16/32768 × 20 µPa × 10^(SPL/20) "
       "(calibration du TXT). Spectres : Welch, Hann 32 768 points, 50 %, signal non filtré, **correction de la courbe typique du "
       f"micro MP23ABS1 appliquée** (de {A['corr_min']:+.1f} dB à 20 Hz à {A['corr_max']:+.1f} dB à 10 kHz, interpolée en log f). "
@@ -906,6 +912,51 @@ def ecrire_lisezmoi(out, R, comp):
     (out / "LISEZMOI.md").write_text("\n".join(o) + "\n", encoding="utf-8")
 
 
+MOTS_POSITION = ("latitude", "longitude", "lat", "lon", "lng", "coordonn", "gps_x", "gps_y")
+
+
+def controle_positions(fichiers, lat, lon, marge=0.05):
+    """Aucun fichier publié ne doit contenir de latitude ni de longitude. Cherche :
+    - les mots de MOTS_POSITION (mot entier pour lat/lon/lng, préfixe sinon) ;
+    - tout nombre tombant dans l'étendue des latitudes ou des longitudes du GPS (± marge en degrés) avec
+      4 décimales ou plus (une position) ou 3 décimales et égal à un point GPS arrondi (une position à 100 m près).
+    Renvoie la liste des problèmes (vide si le contrôle passe)."""
+    import re
+    lat, lon = np.asarray(lat, float), np.asarray(lon, float)
+    lat, lon = lat[np.isfinite(lat)], lon[np.isfinite(lon)]
+    etendues = [(float(lat.min()) - marge, float(lat.max()) + marge), (float(lon.min()) - marge, float(lon.max()) + marge)]
+    arrondis = set(np.round(lat, 3).tolist()) | set(np.round(lon, 3).tolist())
+    problemes = []
+    for p in fichiers:
+        texte = Path(p).read_text(encoding="utf-8")
+        for mot in MOTS_POSITION:
+            motif = rf"\b{mot}\b" if len(mot) <= 3 else rf"\b{mot}"
+            for m in re.finditer(motif, texte, flags=re.IGNORECASE):
+                problemes.append(f"{Path(p).name} : mot « {m.group(0)} » (car. {m.start()})")
+        for m in re.finditer(r"(?<![\w.])-?\d+\.(\d+)", texte):
+            v, dec = float(m.group(0)), len(m.group(1))
+            if not any(a <= v <= b for a, b in etendues):
+                continue
+            if dec >= 4 or (dec == 3 and round(v, 3) in arrondis):
+                problemes.append(f"{Path(p).name} : nombre {m.group(0)} dans l'étendue des positions GPS")
+    return problemes
+
+
+def publier(out: Path, dest: Path, g: dict):
+    """Copie les CSV et le LISEZMOI.md de `out` dans `dest` (dossier versionné), après contrôle des positions.
+    Rien n'est supprimé dans `dest` ; un fichier du même nom est remplacé."""
+    import shutil
+    fichiers = sorted(out.glob("*.csv")) + [out / "LISEZMOI.md"]
+    problemes = controle_positions(fichiers, g["lat"], g["lon"])
+    if problemes:
+        raise SystemExit("Publication refusée, positions GPS possibles :\n  " + "\n  ".join(problemes))
+    dest.mkdir(parents=True, exist_ok=True)
+    for p in fichiers:
+        shutil.copy2(p, dest / p.name)
+    print(f"Publié dans {dest} : {len(fichiers)} fichiers ({', '.join(p.name for p in fichiers)}) ; contrôle des positions GPS : aucune.")
+    return [p.name for p in fichiers]
+
+
 def main():
     # La console Windows (ou un fichier redirigé) est en cp1252 : « ≈ », « ≥ »… y feraient échouer print.
     sys.stdout.reconfigure(encoding="utf-8")
@@ -916,6 +967,8 @@ def main():
     ap.add_argument("--roles", type=Path, default=racine / "outils/depouillement/roles/2026-11-26.json")
     ap.add_argument("--sortie", type=Path, default=racine / "analyse/figures_these")
     ap.add_argument("--recalculer", action="store_true")
+    ap.add_argument("--publier", type=Path, default=racine / "outils/depouillement/resultats_figures",
+                    help="dossier versionné où copier les CSV et le LISEZMOI (après contrôle des positions GPS)")
     a = ap.parse_args()
     out = a.sortie
     cache = out / "cache"
@@ -966,6 +1019,7 @@ def main():
     ecrire_csv(out / "comparaison_document_20-12.csv", ["grandeur", "valeur_document", "valeur_recalculee", "ecart_relatif_pct"],
                comp, [0, 3, 3, 1])
     ecrire_lisezmoi(out, R, comp)
+    publier(out, a.publier, c04["g"])
     resume = {k: v for k, v in R.items() if k not in ("c26", "c04")}
     (cache / "resume.json").write_text(json.dumps(resume, indent=1, ensure_ascii=False, default=str), encoding="utf-8")
     print(json.dumps({k: v for k, v in resume.items() if k != "3"}, indent=1, ensure_ascii=False, default=str)[:6000])

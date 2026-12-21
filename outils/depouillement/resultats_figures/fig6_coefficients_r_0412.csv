@@ -1,0 +1,7 @@
+grandeur,valeur,unite
+r_LAeq_vitesse,0.782,sans unité
+pente_dBA_par_10kmh,0.687,dB(A) par 10 km/h
+r_av_vitesse,-0.348,sans unité
+r_av_vitesse_sans_freinage,-0.035,sans unité
+r_av_LAeq,-0.001,sans unité
+n_minutes,23,minutes
