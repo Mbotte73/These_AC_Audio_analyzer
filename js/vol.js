@@ -1191,6 +1191,13 @@ function niveauInterpoleVol(temps, niveaux, t) {
 // Niveau sonore moyen (voies valides uniquement) a l'instant de chaque point
 // GPS, apres recalage temporel (volDecalages.gps) : null si aucune voie
 // valide ou pas de trace GPS chargee.
+// Moyenne ENERGETIQUE des voies, 10.log10(moyenne des 10^(L/10)), et non
+// moyenne arithmetique des dB (qui sous-estime le niveau des que les voies
+// different : 77 et 67 dB donnent 74,4 dB, pas 72). Une voie dont le niveau
+// interpole n'est pas fini (-Infini sur un silence numerique, NaN entre deux
+// -Infini, bloc perdu, micro coupe) est exclue de la moyenne en ce point au
+// lieu de propager -Infini ; si aucune voie n'est finie, le point vaut null
+// (non colore), comme les autres valeurs manquantes de la trace.
 function calculerNiveauxMoyensGps() {
   if (!volGps || !volGps.lat.length) return null;
   const voies = volVoiesValides();
@@ -1199,9 +1206,14 @@ function calculerNiveauxMoyensGps() {
   const niveaux = new Array(n);
   for (let i = 0; i < n; i++) {
     const tWav = volGps.temps[i] + volDecalages.gps;
-    let somme = 0;
-    for (const v of voies) somme += niveauInterpoleVol(resultatsBase[v].temporel.temps, resultatsBase[v].temporel.niveaux, tWav);
-    niveaux[i] = somme / voies.length;
+    let energie = 0, nb = 0;
+    for (const v of voies) {
+      const l = niveauInterpoleVol(resultatsBase[v].temporel.temps, resultatsBase[v].temporel.niveaux, tWav);
+      if (l === null || !isFinite(l)) continue;
+      energie += Math.pow(10, l / 10);
+      nb++;
+    }
+    niveaux[i] = nb ? 10 * Math.log10(energie / nb) : null;
   }
   return niveaux;
 }

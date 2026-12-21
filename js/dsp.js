@@ -418,6 +418,21 @@ function tiersOctave(freqs, psd, df, ponderation, pref) {
 }
 
 /* ======================================================== lecture WAV */
+// Les coefficients B_A/A_A, B_C/A_C et B_HP20/A_HP20 ci-dessus sont
+// precalcules pour FS_ATTENDU (44 100 Hz, frequence du Teensy). A une autre
+// frequence, ces filtres ont une autre reponse (frequences caracteristiques
+// deplacees en proportion de fs) : LZeq/OASPL, LAeq, LCeq, LCpeak et LAFmax
+// sont faux. Les spectres, les tiers d'octave et le spectrogramme restent
+// valables (ils utilisent la frequence lue dans l'en-tete). Le fichier n'est
+// pas refuse, mais signale clairement (depot et synthese). Renvoie null si
+// la frequence est la bonne, sinon le message a afficher.
+function verifierFrequenceEchantillonnage(fs) {
+  if (fs === FS_ATTENDU) return null;
+  return `Fréquence d'échantillonnage du WAV : ${fs} Hz. Les filtres de pondération A et C et le passe-haut 20 Hz de l'outil ` +
+    `sont calculés pour 44 100 Hz (enregistreur Teensy) : les niveaux globaux de ce fichier (OASPL, LAeq, LCeq, LCpeak, LAFmax) ` +
+    `sont faux et ne doivent pas être utilisés. Les spectres et les tiers d'octave restent valables.`;
+}
+
 function lireWav(buffer) {
   const dv = new DataView(buffer);
   if (dv.getUint32(0,false) !== 0x52494646) throw new Error("Fichier non reconnu comme WAV (en-tete RIFF absent).");
@@ -454,7 +469,8 @@ function lireWav(buffer) {
       p += 2;
     }
   }
-  return { fs: fmt.sampleRate, nCh, canaux, dureeS: nSamples/fmt.sampleRate };
+  return { fs: fmt.sampleRate, nCh, canaux, dureeS: nSamples/fmt.sampleRate,
+           avertissementFrequence: verifierFrequenceEchantillonnage(fmt.sampleRate) };
 }
 
 /* ================================================= lecture calibration */

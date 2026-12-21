@@ -134,6 +134,7 @@ async function lireFichiersDeposes(fichiers, fichierWav, fichierTxt) {
       document.getElementById("nomWav").textContent =
         `Audio : ${fichierWav.name} (${formatDureeCourte(wavData.dureeS)}, ${wavData.nCh} voie${wavData.nCh>1?"s":""}, ${wavData.fs} Hz)`;
       construireSelectionVoies();
+      if (wavData.avertissementFrequence) avertissement = (avertissement ? avertissement + " " : "") + wavData.avertissementFrequence;
     } catch(err) {
       alert("Erreur de lecture du fichier WAV : " + err.message);
       wavData = null;
@@ -961,6 +962,7 @@ function construirePanelSynthese() {
   panel.id = "panelSynthese";
   panel.innerHTML = `<h2>Synthèse — ${wavData.nomFichier}</h2>` +
     (uneCalibree ? "" : `<div class="avertissement">Étalonnage non renseigné pour au moins une voie : les niveaux affichés sont en dBFS relatif, pas en dB SPL absolu.</div>`) +
+    (wavData.avertissementFrequence ? `<div class="avertissement avertissement-frequence">${wavData.avertissementFrequence}</div>` : "") +
     `<table><thead><tr><th>Voie</th><th>OASPL (${unite})</th><th>LAeq (${unite})</th><th>LCeq (${unite})</th><th>LCpeak (${unite})</th><th>LAFmax (${unite})</th><th>État</th></tr></thead><tbody>` +
     resultatsBase.map(r=>`<tr><td>${nomVoie(r.voie)}</td><td>${r.leqZ.toFixed(1)}</td><td>${r.leqA.toFixed(1)}</td><td>${r.leqC.toFixed(1)}</td><td>${r.lcpeak.toFixed(1)}</td><td>${r.lafmax.toFixed(1)}</td>` +
       `<td><span class="badge-cal ${r.calibre ? "calibre" : "non-calibre"}" title="${r.calibre ? "Voie étalonnée : niveaux en dB SPL absolu." : "Voie non étalonnée : niveaux en dBFS relatif, pas de dB SPL absolu fiable."}">${r.calibre ? "dB SPL" : "dBFS"}</span></td></tr>`).join("") +
@@ -1029,10 +1031,12 @@ function formatMinSecVolPrecis(s) {
 
 function telechargerCsv() {
   const unite = uniteCourante();
-  let csv = `voie,calibre,OASPL (${unite}),LAeq (${unite}),LCeq (${unite}),LAFmax (${unite}),LCpeak (${unite}),duree_s\n`;
+  // Colonnes dans l'ordre du tableau affiche et des cartes (niveauxGlobaux) :
+  // OASPL, LAeq, LCeq, LCpeak, LAFmax.
+  let csv = `voie,calibre,${niveauxGlobaux({}).map(([nom]) => `${nom} (${unite})`).join(",")},duree_s\n`;
   for (const v of voiesAnalysees()) {
     const r = resultatsBase[v];
-    csv += `${nomVoie(r.voie)},${r.calibre?"oui":"non"},${r.leqZ.toFixed(2)},${r.leqA.toFixed(2)},${r.leqC.toFixed(2)},${r.lafmax.toFixed(2)},${r.lcpeak.toFixed(2)},${wavData.dureeS.toFixed(2)}\n`;
+    csv += `${nomVoie(r.voie)},${r.calibre?"oui":"non"},${niveauxGlobaux(r).map(([, val]) => val.toFixed(2)).join(",")},${wavData.dureeS.toFixed(2)}\n`;
   }
   const blob = new Blob([csv], {type:"text/csv;charset=utf-8"});
   const a = document.createElement("a");

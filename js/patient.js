@@ -679,7 +679,7 @@ function patSectionVibrations(res) {
       "Le rééchantillonnage sur une grille régulière (interpolation linéaire) atténue légèrement le haut de bande : environ 1 dB à 20 % de la fréquence d'échantillonnage, moins de 0,1 dB à 5 %."));
   }
   for (const r of [res.support, res.plancher]) {
-    if (ok(r) && r.trous) sec.appendChild(patElement("p", "note", `${r.nomFichier} : ${r.trous} interruption(s) d'enregistrement détectée(s) ; les valeurs y sont interpolées linéairement.`));
+    if (ok(r) && r.trous) sec.appendChild(patElement("p", "note", `${r.nomFichier} : ${r.trous} interruption(s) d'enregistrement détectée(s) ; elles sont exclues des calculs (RMS, VDV, MTVV, DSP, valeurs par minute), sans interpolation à travers les trous.`));
   }
   return sec;
 }
@@ -699,7 +699,10 @@ function patSectionConfort(res) {
   const lignes = tels.map(([nom, r]) => {
     const v = r.axeVert;
     const ratioMtvv = r.mtvv[v] / r.aw[v];
-    const ratioVdv = r.vdv[v] / (r.aw[v] * Math.pow(r.duree, 0.25));
+    // T = duree VALIDE (trous et pauses exclus), la duree sur laquelle VDV et
+    // a_w sont reellement integres : avec la duree de la periode, un trou
+    // gonflait T et faisait passer le rapport sous le critere de 1,75.
+    const ratioVdv = r.vdv[v] / (r.aw[v] * Math.pow(r.dureeValide, 0.25));
     const cls = PAT_CLASSES_CONFORT[patClasseConfort(r.av)];
     return `<tr><td>${nom}</td>` +
       PAT_NOMS_AXES.map((_, a) => `<td>${patFormat(r.aw[a], 3)}</td>`).join("") +
@@ -712,7 +715,7 @@ function patSectionConfort(res) {
   t.innerHTML = `<thead><tr><th>Position</th><th>a<sub>w</sub> x (m/s²)</th><th>a<sub>w</sub> y (m/s²)</th><th>a<sub>w</sub> z (m/s²)</th><th>Valeur totale a<sub>v</sub> (m/s²)</th><th>VDV (m/s<sup>1,75</sup>)</th><th>Facteur de crête (vertical)</th><th>MTVV / a<sub>w</sub> (vertical)</th><th>VDV / (a<sub>w</sub>·T<sup>1/4</sup>) (vertical)</th></tr></thead><tbody>${lignes.join("")}</tbody>`;
   sec.appendChild(t);
   sec.appendChild(patElement("p", "note",
-    "⚠ : critère d'ISO 2631-1 (6.3.3) indiquant que la valeur efficace sous-estime les chocs (MTVV / aw > 1,5 ou VDV / (aw·T^1/4) > 1,75) : la VDV et la MTVV sont alors les indicateurs à retenir. " +
+    "⚠ : critère d'ISO 2631-1 (6.3.3) indiquant que la valeur efficace sous-estime les chocs (MTVV / aw > 1,5 ou VDV / (aw·T^1/4) > 1,75, T = durée valide, interruptions exclues) : la VDV et la MTVV sont alors les indicateurs à retenir. " +
     "Valeur totale sur la période rangée sur l'échelle de confort de l'annexe C (plages qui se chevauchent : classe la moins sévère retenue)."));
 
   const base = baseNomFichier();
