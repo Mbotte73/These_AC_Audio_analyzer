@@ -1,14 +1,19 @@
 # -*- coding: utf-8 -*-
-"""Contrôle de l'hyperlapse final : valeurs affichées contre trajet_par_seconde_these.csv et la figure 5.
+"""Contrôle de l'hyperlapse (version 2) : valeurs affichées contre les données, loi de temps.
 
-1. 5 images extraites du MP4 (départ, départ + 2 min, plus fort freinage, une minute d'autoroute stable,
-   dernière image avant le carton) -> video_finale/controle_final/*.png ;
-2. pour chacune : texte affiché (journal du rendu, incrustations_final.csv), valeurs recalculées ici
-   indépendamment à partir du trajet par seconde, pas de 10 s de la figure 5 le plus proche ;
-3. même calcul que la vidéo (hyperlapse_30s.valeurs_10s) appliqué aux centres des 195 pas de la figure 5 :
-   doit redonner la figure 5 ;
-4. pic de vibrations et creux de vitesse autour du plus fort freinage.
-Sortie : analyse/2026-12-04/video_finale/controle_video.md
+1. 5 images extraites du MP4 (ville, ralentissement de 11:11:30, une minute d'autoroute stable, plus fort freinage,
+   dernière image avant le carton) -> video_finale/controle_v2/*.png ; pour chacune :
+   - texte affiché (journal du rendu, incrustations_v2.csv) contre un recalcul indépendant à partir du trajet par seconde ;
+   - tolérance (< 1 dB, < 0.05 m/s²) contre une fenêtre de 10 s CENTRÉE sur l'image, calculée avec les règles de la
+     figure 5 directement sur les données recalées de figures_these.calc_0412 (points GPS, secondes de son, secondes
+     d'accéléromètre), sans passer par le trajet par seconde ;
+   - pas fixe de 10 s de la figure 5 le plus proche : pour information (décalé de l'image de 5 s au plus) ;
+   - facteur affiché contre la loi recalculée ici ;
+2. même calcul que la vidéo (hyperlapse_30s.valeurs_10s) aux centres des 195 pas de la figure 5 : doit redonner la figure 5 ;
+3. pic de vibrations et creux de vitesse autour du plus fort freinage ;
+4. loi de temps : durées à l'écran (arrêt, ville, autoroute, freinage), facteurs.
+Sortie : analyse/2026-12-04/video_finale/controle_video.md (régénéré à chaque fois). La vérification à l'œil est
+écrite à la main dans controle_visuel.md, que ce script ne touche pas.
 Usage : python controle_video.py
 """
 import csv
@@ -26,7 +31,7 @@ import chemins  # noqa: E402
 import hyperlapse_30s as h30  # noqa: E402
 
 FIN = chemins.FINALE
-SEUIL_DB, SEUIL_AV, SEUIL_V = 1.0, 0.05, 2.0
+SEUIL_DB, SEUIL_AV = 1.0, 0.05
 
 
 def lire(p, sep):
@@ -44,7 +49,7 @@ def num(x):
 
 
 def recalcul(T, t):
-    """Moyennes sur les secondes dont le centre est dans [t - 5, t + 5[ (calcul indépendant de la vidéo)."""
+    """Moyennes sur les secondes du trajet dont le centre est dans [t - 5, t + 5[ (calcul indépendant de la vidéo)."""
     rows = [r for r in T if t - 5 <= num(r["t_huawei_epoch_s"]) < t + 5]
     nv = np.array([int(r["n_points_GPS"]) for r in rows])
     v = np.array([num(r["vitesse_GPS_kmh"]) for r in rows])
@@ -55,7 +60,21 @@ def recalcul(T, t):
     L = float(10 * np.log10(np.sum((ns * 10 ** (np.nan_to_num(la) / 10))[ns > 0]) / ns.sum())) if ns.sum() >= 5 else np.nan
     a = av[np.isfinite(av)]
     A = float(np.sqrt(np.mean(a ** 2))) if len(a) >= 5 else np.nan
-    return V, L, A, len(rows)
+    return V, L, A
+
+
+def fenetre_brute(c, ft, t):
+    """Règles de la figure 5 (figures_these.fig_5) sur la fenêtre [t - 5, t + 5[ centrée sur l'image, données recalées brutes."""
+    a, b = t - 5, t + 5
+    mv = (c["tb"] >= a) & (c["tb"] < b)
+    V = float(np.mean(c["vb_kmh"][mv])) if mv.sum() >= 5 else np.nan
+    ms_ = (c["t_son"] >= a) & (c["t_son"] < b)
+    L = float(ft.dp.db(np.mean(c["e_son"][ms_]), ft.dp.PREF)) if ms_.sum() >= 5 else np.nan
+    ma = (c["t_acc"] >= a) & (c["t_acc"] < b)
+    sel = c["ms"][ma]
+    sel = sel[np.isfinite(sel[:, 0])]
+    A = float(np.sqrt(np.sum(np.mean(sel, 0)))) if len(sel) >= 5 else np.nan
+    return V, L, A
 
 
 def extraire(mp4, k, dest):
@@ -66,11 +85,16 @@ def extraire(mp4, k, dest):
 
 
 def main():
+    sys.path.insert(0, str(chemins.DEPOUILLEMENT))
+    import figures_these as ft
+    c04 = ft.calc_0412(chemins.DATA, chemins.FIGURES / "cache", False)
     T = lire(chemins.TRAJET, ",")
     F5 = lire(chemins.FIGURES / "fig5_trajet_pas10s_0412.csv", ",")
     J = lire(FIN / f"incrustations_{h30.NOM}.csv", ";")
+    LT = lire(FIN / f"loi_temps_{h30.NOM}.csv", ";")
     pj = json.loads((FIN / f"plan_{h30.NOM}.json").read_text(encoding="utf-8"))
     q = json.loads((FIN / f"qualite_{h30.NOM}_{h30.N_ROUTE}.json").read_text(encoding="utf-8"))
+    loi = pj["loi_de_temps"]
     mp4 = FIN / h30.MP4
     tj = np.array([num(r["t_huawei_epoch_s"]) for r in J])
     tT = np.array([num(r["t_huawei_epoch_s"]) for r in T])
@@ -81,6 +105,7 @@ def main():
     t_dep = float(tT[ar][-1] + 0.5)
     t_fr = float(tT[[r["plus_fort_freinage"] == "1" for r in T]][0])
     vT = np.array([num(r["vitesse_GPS_kmh"]) for r in T])
+    t_1130 = datetime.fromtimestamp(tT[0]).replace(hour=11, minute=11, second=30, microsecond=0).timestamp()
     # minute d'autoroute stable : 60 s consécutives à >= 90 km/h, écart-type de vitesse minimal, dans la vidéo, loin du freinage
     best = None
     for i in range(len(T) - 60):
@@ -92,10 +117,12 @@ def main():
                 best = (s, i, float(w.mean()))
     s_aut, i_aut, v_aut = best
     t_aut = tT[i_aut] + 29.5
-    cibles = [("Départ (fin de l'arrêt avant départ)", t_dep), ("Départ + 2 min", t_dep + 120), ("Plus fort freinage", t_fr),
+    cibles = [("Ville (départ + 30 s)", t_dep + 30), ("Ralentissement de 11:11:30", t_1130),
               (f"Autoroute stable ({hh(tT[i_aut] - 0.5, 0)} → {hh(tT[i_aut] + 59.5, 0)}, {v_aut:.1f} km/h, écart-type {s_aut:.1f} km/h)", t_aut),
-              ("Dernière image avant le carton", None)]
-    dos = FIN / "controle_final"
+              ("Plus fort freinage", t_fr), ("Dernière image avant le carton", None)]
+    # loi recalculée ici : k = c · max(v10, 25)^1.5 après la transition (v10 = vitesse du recalcul indépendant)
+    t_fin_tr = t_dep + h30.T_TRANSITION
+    dos = FIN / f"controle_{h30.NOM}"
     dos.mkdir(exist_ok=True)
     lignes, ok_tout = [], True
     for nom, t in cibles:
@@ -103,17 +130,21 @@ def main():
         r = J[k]
         tk = tj[k]
         img = extraire(mp4, k, dos / f"image_{k:03d}.png")
-        V, L, A, n = recalcul(T, tk)
+        V, L, A = recalcul(T, tk)
+        Vb, Lb, Ab = fenetre_brute(c04, ft, tk)
         j5 = int(np.argmin(np.abs(c5 - tk)))
-        d5 = tk - c5[j5]
         aff = (r["vitesse_affichee"], r["bruit_affiche"], r["vibrations_affichees"])
         eg = (aff[0] == h30.fmt(V, 0, "km/h"), aff[1] == h30.fmt(L, 1, "dB(A)"), aff[2] == h30.fmt(A, 2, "m/s²"),
               r["heure_affichee"] == hh(tk, 0))
-        e5 = (V - V5[j5], L - L5[j5], A - A5[j5])
-        ok5 = abs(e5[1]) < SEUIL_DB and abs(e5[2]) < SEUIL_AV
+        dv, dl, da = num(r["vitesse_kmh"]) - Vb, num(r["LAeq_dBA"]) - Lb, num(r["a_v_ms2"]) - Ab
+        okc = abs(dl) < SEUIL_DB and abs(da) < SEUIL_AV
+        kf = num(r["facteur"])
+        k_ind = loi["c"] * max(V, h30.V_PLANCHER) ** h30.EXPOSANT if tk > t_fin_tr else np.nan
+        okf = r["facteur_affiche"] == f"× {h30.facteur_affiche(kf)}" and (np.isnan(k_ind) or abs(k_ind / kf - 1) < 0.01)
         ok_tout &= all(eg)
-        lignes.append(dict(nom=nom, k=k, tk=tk, img=img.name, aff=aff, heure=r["heure_affichee"], V=V, L=L, A=A, n=n, eg=eg,
-                           j5=j5, d5=d5, f5=(V5[j5], L5[j5], A5[j5]), e5=e5, ok5=ok5, repere=r["repere_freinage"]))
+        lignes.append(dict(nom=nom, k=k, tk=tk, img=img.name, aff=aff, heure=r["heure_affichee"], V=V, L=L, A=A, eg=eg,
+                           b=(Vb, Lb, Ab), ec=(dv, dl, da), okc=okc, j5=j5, d5=tk - c5[j5], f5=(V5[j5], L5[j5], A5[j5]),
+                           repere=r["repere_freinage"], kf=kf, kaff=r["facteur_affiche"], k_ind=k_ind, okf=okf))
     # même calcul que la vidéo aux centres des pas de la figure 5
     X = h30.valeurs_10s(h30.lire_trajet(), c5)
     ex = [np.nanmax(np.abs(X[:, i] - ref)) for i, ref in enumerate((V5, L5, A5))]
@@ -128,40 +159,58 @@ def main():
     mT = np.abs(tT - t_fr) <= 90
     iv = np.flatnonzero(mT)[np.nanargmin(vT[mT])]
     k_glob = int(np.nanargmax(a10))
-    pas = pj["pas_reel_s"]
     pic_ok = abs(tj[ka] - tj[kv]) <= 10 and j5a == j5v
+    kc = np.array([num(r["facteur"]) for r in LT])
+    seg = loi["segments"]
+    facteurs_ok = all(l_["okf"] for l_ in lignes)
 
     o = []
     w = o.append
-    w("# Contrôle de la vidéo finale\n")
+    w("# Contrôle de la vidéo (version 2)\n")
     w(f"Produit le {datetime.now():%d/%m/%Y %H:%M} par `outils/video/controle_video.py`. Vidéo : `{mp4.name}` "
       f"({mp4.stat().st_size / 1e6:.1f} Mo), {q['images']} images de route + {q['images_carton']} de carton à 25 i/s = {q['duree_s']:.0f} s ; "
-      f"plage {pj['debut_huawei'].replace(',', '.')} → {pj['fin_huawei'].replace(',', '.')} (heure Huawei) ; pas réel {pas:.3f} s par image, "
-      f"facteur {pj['facteur']:.2f} (affiché « × {q['facteur_affiche']} »).\n")
+      f"plage {pj['debut_huawei'].replace(',', '.')} → {pj['fin_huawei'].replace(',', '.')} (heure Huawei) ; loi de temps "
+      f"{loi['formule']}, c = {loi['c']:.5f} ; facteur de {kc.min():.1f} à {kc.max():.1f} selon les images "
+      f"(moyen {pj['facteur_moyen']:.2f}).\n")
     w("Sources : `analyse/figures_these/trajet_par_seconde_these.csv` (une ligne par seconde) et `fig5_trajet_pas10s_0412.csv` "
-      "(pas fixes de 10 s), produits par `figures_these.py`. Valeurs affichées : moyennes sur les secondes dont le centre est à moins "
-      "de 5 s de l'instant de l'image (10 s), mêmes règles que la figure 5. Heure affichée : instant central de l'image, tronqué à la seconde.\n")
+      "(pas fixes de 10 s), produits par `figures_these.py`, et les données recalées de `figures_these.calc_0412`. Valeurs affichées : "
+      "moyennes sur les secondes dont le centre est à moins de 5 s de l'instant de l'image (10 s de temps réel), règles de la "
+      "figure 5. Heure affichée : instant central de l'image, tronqué à la seconde. La vérification à l'œil est dans "
+      "`controle_visuel.md` (écrit à la main, non régénéré).\n")
     w("## 1. Cinq images extraites du MP4\n")
-    w(f"Images dans `controle_final/`. « Affiché » = texte incrusté (journal du rendu, vérifié à l'œil sur les images extraites) ; "
-      f"« recalculé » = moyenne sur 10 s refaite ici à partir du trajet par seconde ; « figure 5 » = pas de 10 s le plus proche "
-      f"(son centre est à moins de 5 s de l'image). Écart attendu à la figure 5 : moins de {SEUIL_DB:g} dB et {SEUIL_AV:g} m/s².\n")
-    w("| image | instant (Huawei) | heure affichée | vitesse affichée / recalculée / fig. 5 | bruit affiché / recalculé / fig. 5 | "
-      "vibrations affichées / recalculées / fig. 5 | écart à la fig. 5 (km/h ; dB ; m/s²) | affiché = recalculé | écart fig. 5 dans la tolérance |")
-    w("|---|---|---|---|---|---|---|---|---|")
+    w(f"Images dans `controle_{h30.NOM}/`. « Affiché » = texte incrusté (journal du rendu) ; « recalculé » = moyenne sur 10 s refaite "
+      f"ici à partir du trajet par seconde ; « fenêtre centrée » = règles de la figure 5 appliquées aux données recalées sur "
+      f"[image − 5 s, image + 5 s[ ; tolérance : moins de {SEUIL_DB:g} dB et {SEUIL_AV:g} m/s² entre la valeur affichée (non arrondie) "
+      f"et la fenêtre centrée. Facteur « recalculé » : c · max(v10, 25)^1.5 avec la vitesse recalculée (sans objet pendant "
+      f"l'arrêt et la transition).\n")
+    w("| image | instant (Huawei) | heure affichée | facteur affiché (loi ; recalculé) | vitesse affichée / recalculée / fenêtre centrée | "
+      "bruit affiché / recalculé / fenêtre centrée | vibrations affichées / recalculées / fenêtre centrée | écart à la fenêtre centrée "
+      "(km/h ; dB ; m/s²) | affiché = recalculé | dans la tolérance |")
+    w("|---|---|---|---|---|---|---|---|---|---|")
+    for l_ in lignes:
+        Vb, Lb, Ab = l_["b"]
+        ki = "transition" if np.isnan(l_["k_ind"]) else f"{l_['k_ind']:.2f}"
+        w(f"| {l_['nom']} : n° {l_['k']} (`{l_['img']}`) | {hh(l_['tk'])} | {l_['heure']} | {l_['kaff']} ({l_['kf']:.2f} ; {ki}) | "
+          f"{l_['aff'][0]} / {l_['V']:.2f} / {Vb:.2f} | {l_['aff'][1]} / {l_['L']:.2f} / {Lb:.2f} | {l_['aff'][2]} / {l_['A']:.3f} / {Ab:.3f} | "
+          f"{l_['ec'][0]:+.2f} ; {l_['ec'][1]:+.3f} ; {l_['ec'][2]:+.4f} | "
+          f"{'oui' if all(l_['eg']) and l_['okf'] else 'NON ' + str(l_['eg']) + ' facteur ' + str(l_['okf'])} | {'oui' if l_['okc'] else 'NON'} |")
+    w("")
+    n_hors = sum(not l_["okc"] for l_ in lignes)
+    w(f"Toutes les valeurs affichées (heure, facteur, vitesse, bruit, vibrations) sont égales, à l'arrondi d'affichage, au recalcul "
+      f"indépendant : **{'oui' if ok_tout and facteurs_ok else 'NON'}**. Écart à la fenêtre centrée dans la "
+      f"tolérance sur les 5 images : **{'oui' if not n_hors else f'NON ({n_hors} image(s))'}**. Repère « plus fort freinage » visible "
+      f"sur l'image du freinage : {'oui' if lignes[3]['repere'] == '1' else 'NON'}.\n")
+    w("Les petits écarts à la fenêtre centrée viennent de ce que la vidéo agrège des secondes entières du trajet par seconde "
+      "(grille de la figure 5), alors que la fenêtre centrée coupe les données à l'instant exact de l'image.\n")
+    w("Pas fixe de 10 s de la figure 5 le plus proche, pour information (il peut être décalé de l'image de 5 s au plus ; en phase "
+      "de freinage, la grandeur varie vite et l'écart n'est pas une erreur) :\n")
+    w("| image | centre du pas (décalage) | vitesse / bruit / vibrations de la figure 5 | écart affiché − figure 5 |")
+    w("|---|---|---|---|")
     for l_ in lignes:
         V5_, L5_, A5_ = l_["f5"]
-        w(f"| {l_['nom']} : n° {l_['k']} (`{l_['img']}`) | {hh(l_['tk'])} | {l_['heure']} | {l_['aff'][0]} / {l_['V']:.2f} / {V5_:.1f} | "
-          f"{l_['aff'][1]} / {l_['L']:.2f} / {L5_:.1f} | {l_['aff'][2]} / {l_['A']:.3f} / {A5_:.3f} | "
-          f"{l_['e5'][0]:+.1f} ; {l_['e5'][1]:+.2f} ; {l_['e5'][2]:+.3f} (pas centré à {l_['d5']:+.1f} s) | "
-          f"{'oui' if all(l_['eg']) else 'NON ' + str(l_['eg'])} | {'oui' if l_['ok5'] else 'NON'} |")
+        w(f"| n° {l_['k']} | {F5[l_['j5']]['heure_huawei']} ({l_['d5']:+.1f} s) | {V5_:.1f} km/h / {L5_:.1f} dB(A) / {A5_:.3f} m/s² | "
+          f"{l_['V'] - V5_:+.1f} km/h ; {l_['L'] - L5_:+.2f} dB ; {l_['A'] - A5_:+.3f} m/s² |")
     w("")
-    w(f"Toutes les valeurs affichées sont égales, à l'arrondi d'affichage, au recalcul indépendant : **{'oui' if ok_tout else 'NON'}**. "
-      f"Repère « plus fort freinage » visible sur l'image du freinage : {'oui' if lignes[2]['repere'] == '1' else 'NON'}.\n")
-    n_hors = sum(not l_["ok5"] for l_ in lignes)
-    if n_hors:
-        w(f"**{n_hors} image(s) hors de la tolérance par rapport à la figure 5.** La vidéo et la figure 5 n'ont pas les mêmes fenêtres : "
-          "la vidéo moyenne les 10 s centrées sur l'image, la figure 5 des pas fixes de 10 s ; quand la grandeur varie vite (freinage), "
-          "deux fenêtres décalées de quelques secondes donnent des valeurs différentes. Le contrôle exact est le § 2.\n")
     w("## 2. Même calcul que la vidéo aux centres des pas de la figure 5\n")
     w(f"`hyperlapse_30s.valeurs_10s` appliqué aux {len(c5)} centres de pas de la figure 5 : écart maximal {ex[0]:.3f} km/h, "
       f"{ex[1]:.3f} dB, {ex[2]:.4f} m/s² (arrondis du CSV de la figure 5 : 0.05 km/h, 0.05 dB, 0.0005 m/s²) ; "
@@ -169,17 +218,41 @@ def main():
     w("## 3. Pic de vibrations et creux de vitesse au freinage\n")
     w(f"Plus fort freinage (trajet par seconde, définition de la figure 6) : {hh(t_fr)}. Sur ±90 s :\n")
     w(f"- vidéo : vitesse minimale à l'image {kv} ({hh(tj[kv])}, {v10[kv]:.1f} km/h) ; vibrations maximales à l'image {ka} "
-      f"({hh(tj[ka])}, {a10[ka]:.2f} m/s²) ; écart {tj[ka] - tj[kv]:+.1f} s ({(tj[ka] - tj[kv]) / pas:+.0f} image(s)) ;")
+      f"({hh(tj[ka])}, {a10[ka]:.2f} m/s²) ; écart {tj[ka] - tj[kv]:+.1f} s de temps réel, {ka - kv:+d} image(s) ;")
     w(f"- figure 5 : creux de vitesse au pas centré sur {F5[j5v]['heure_huawei']} ({V5[j5v]:.1f} km/h), pic de vibrations au pas "
       f"{F5[j5a]['heure_huawei']} ({A5[j5a]:.3f} m/s²) : {'même pas' if j5a == j5v else 'pas différents'} ;")
     w(f"- par seconde : vitesse minimale à {T[iv]['heure_huawei']} ({vT[iv]:.1f} km/h), {tT[iv] - t_fr:+.0f} s après l'instant de plus forte décélération ;")
     w(f"- maximum des vibrations sur toute la vidéo : image {k_glob} ({hh(tj[k_glob])}, {a10[k_glob]:.2f} m/s²).\n")
     w(f"Le pic de vibrations tombe sur le creux de vitesse du freinage (à 10 s près dans la vidéo, même pas de 10 s dans la figure 5) : "
       f"**{'oui' if pic_ok else 'NON'}**.\n")
+    w("## 4. Loi de temps\n")
+    w(f"Facteur instantané {loi['formule']} avec v10 la vitesse GPS sur 10 s centrées ; c = {loi['c']:.5f}, choisi pour que la route "
+      f"dure {loi['route_ecran_s']:.2f} s à l'écran (+ 2 s de carton). Arrêt avant départ à facteur constant {loi['k_arret']:.2f}, "
+      f"puis passage progressif vers la loi sur {loi['transition_reel_s']:g} s de temps réel.\n")
+    w("| vitesse | 30 km/h | 50 km/h | 90 km/h | 130 km/h |")
+    w("|---|---|---|---|---|")
+    fa = loi["facteur_a"]
+    w(f"| facteur | {fa['30_kmh']:.1f} | {fa['50_kmh']:.1f} | {fa['90_kmh']:.1f} | {fa['130_kmh']:.1f} |\n")
+    w("| tronçon | heures (Huawei) | durée réelle | durée à l'écran | facteur moyen |")
+    w("|---|---|---|---|---|")
+    for cle, nom in (("arret", "Arrêt avant départ"), ("ville", "Ville"), ("autoroute", "Autoroute (freinage exclu)"),
+                     ("freinage", "Freinage (jusqu'au creux de vitesse)"), ("freinage_episode", "Épisode de freinage (jusqu'au retour à 120 km/h)")):
+        s_ = seg[cle]
+        hs = (f"{s_['debut']} → {s_['fin']}" if "debut" in s_ else
+              f"{s_['avant_freinage']['debut']} → {s_['avant_freinage']['fin']} et {s_['apres_freinage']['debut']} → {s_['apres_freinage']['fin']}")
+        w(f"| {nom} | {hs.replace(',', '.')} | {s_['reel_s']:.1f} s | {s_['ecran_s']:.2f} s | × {s_['facteur_moyen']:.1f} |")
+    w("")
+    noms = dict(ville="ville", autoroute="autoroute", freinage="freinage", freinage_episode="épisode de freinage")
+    w("Définitions :\n")
+    for k_, n_ in noms.items():
+        w(f"- {n_} : {seg[k_]['definition'].replace('>=', '≥')} ;")
+    w("")
+    w(f"Images de route pendant l'arrêt avant départ : {pj['images_pendant_arret']} (1.5 s × 25 i/s = 37.5). Facteur des images : "
+      f"{kc.min():.2f} à {kc.max():.2f} ; facteurs affichés : {', '.join('× ' + str(x) for x in q['facteurs_affiches'])}.\n")
     (FIN / "controle_video.md").write_text("\n".join(o) + "\n", encoding="utf-8")
     print("\n".join(o))
-    print(json.dumps(dict(valeurs_egales=ok_tout, figure5_exacte=[float(x) for x in ex], pic_ok=bool(pic_ok),
-                          hors_tolerance=n_hors), ensure_ascii=False))
+    print(json.dumps(dict(valeurs_egales=ok_tout, facteurs_ok=facteurs_ok, figure5_exacte=[float(x) for x in ex],
+                          pic_ok=bool(pic_ok), hors_tolerance=n_hors), ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -250,3 +250,74 @@ Hyperlapse « vue de la route » du trajet du 04/12, terminé. Les commits sont 
   - 494 images sur 700 sans flou de mouvement, faute d'alignement accepté. Proportion proche de l'essai validé : 152/200.
 - `controle_video.md` contient un § 4 de vérification à l'œil, ajouté à la main. Une régénération l'efface : il faut le recopier.
 - Les essais précédents (`*_plates*`, `*_30s*`) et les scripts d'origine dans `analyse/2026-12-04/` sont conservés, non modifiés.
+
+### Retouche : version 2, accéléré lié à la vitesse (21/12, soir)
+
+Demande : la ville passait trop vite (3.5 s à facteur constant). Commit de la retouche sur `outils/depouillement`, poussé. Les sorties de la version 1 sont conservées, non modifiées.
+
+**Ce qui a été fait**
+
+1. **Loi de temps** (`hyperlapse_30s.loi_de_temps`) :
+   - facteur instantané k(t) = c · max(v10(t), 25 km/h)^1.5, avec v10 la vitesse GPS sur 10 s centrées, lue dans le trajet par seconde ;
+   - c = 0.05522, par bissection, pour 28.00 s de route à l'écran (+ 2 s de carton = 30 s) ;
+   - arrêt avant départ (64.0 s) : 1.5 s à l'écran, facteur constant × 42.67 ;
+   - puis passage en douceur (log k, smoothstep) vers la loi de vitesse, sur 20 s de temps réel.
+
+   | Vitesse | 30 km/h | 50 km/h | 130 km/h |
+   | --- | --- | --- | --- |
+   | Facteur | × 9.1 | × 19.5 | × 81.8 |
+
+   | Tronçon | Durée réelle | À l'écran, v2 | À l'écran, v1 |
+   | --- | --- | --- | --- |
+   | Ville (11:09:10 → 11:12:20) | 190.1 s | **7.72 s** | 3.47 s |
+   | Autoroute (freinage exclu) | 1219.4 s | **16.68 s** | 22.24 s |
+   | Freinage (11:21:48 → creux de vitesse à 11:22:15) | 27.0 s | **0.90 s** | 0.49 s |
+   | Épisode de freinage (jusqu'au retour à 120 km/h) | 62.0 s | 2.10 s | 1.13 s |
+
+   Les définitions des tronçons sont dans `outils/video/LISEZMOI.md` et dans `controle_video.md`.
+2. **Facteur affiché = facteur instantané**, arrondi à 1 sous × 20 et à 5 au-dessus (de × 9 à × 90). Les valeurs mesurées restent des moyennes sur 10 s de temps réel centrées sur l'image.
+3. **Sélection des photos refaite selon la loi ; fondus enchaînés.**
+   - Là où plusieurs images retombent sur la même photo, un fondu passe à la photo suivante : 136 images, dont 22 alignées par homographie et 114 en fondu simple.
+   - L'image est tenue pendant l'arrêt (38 images).
+   - **Image sans photo : une seule**, l'image 238 (11:12:36–37), où 2 sous-vues n'ont aucune photo plate à 250 m. Elles prennent la photo de la sous-vue suivante (256 et 274 m), comme en version 1. Aucune image grise.
+4. **Retouches précédentes** : elles n'étaient pas faites, je les ai faites.
+   - Recadrage de stabilisation de 3.5 % au lieu de 10 %, avec une correction réduite si elle découvrait un bord (210 images).
+   - Contrôle sur une fenêtre de 10 s centrée sur l'image.
+   - `controle_visuel.md` séparé, écrit à la main, que la régénération ne touche pas.
+5. **Commande unique** lancée de bout en bout : 11 min 53 s, toutes photos en cache, images brutes recalculées en entier.
+   - **MP4** : `analyse/2026-12-04/video_finale/hyperlapse_route_4-12_30s_v2.mp4`, 33 094 558 octets (33.1 Mo), 30 s.
+   - Copie : `C:\Users\marlo\Desktop\hyperlapse_route_4-12_30s_v2.mp4`, même SHA-256. La première version du Bureau n'est pas écrasée.
+
+**Contrôle** (`controle_video.md`)
+
+| Image | Heure | Facteur | Vitesse | Bruit | Vibrations | Écart à la fenêtre centrée (dB ; m/s²) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Ville, départ + 30 s (n° 92) | 11:09:39 | × 9 | 30 km/h | 64.1 dB(A) | 0.49 m/s² | −0.000 ; −0.0000 |
+| Ralentissement de 11:11:30 (n° 186) | 11:11:29 | × 19 | 49 km/h | 67.0 dB(A) | 0.46 m/s² | −0.000 ; +0.0000 |
+| Autoroute stable (n° 520) | 11:24:21 | × 80 | 130 km/h | 74.2 dB(A) | 0.82 m/s² | +0.098 ; +0.0000 |
+| Plus fort freinage (n° 454) | 11:22:11 | × 17 | 46 km/h | 72.5 dB(A) | 1.33 m/s² | −0.000 ; −0.0000 |
+| Dernière avant le carton (n° 699) | 11:33:40 | × 80 | 127 km/h | 75.1 dB(A) | 0.45 m/s² | +0.000 ; +0.0000 |
+
+- **Affiché = recalculé** indépendamment depuis le trajet par seconde : heure, facteur, vitesse, bruit et vibrations, sur les 5 images.
+- **Écart à la fenêtre centrée dans la tolérance sur les 5 images.**
+  - La fenêtre est [image − 5 s, image + 5 s[, avec les règles de la figure 5 appliquées aux données recalées de `figures_these.calc_0412`.
+  - La tolérance est de 1 dB et 0.05 m/s².
+- **Pas fixe le plus proche de la figure 5, pour information.** Au freinage, l'écart est de −9.3 km/h et +0.042 m/s² (pas décalé de 2.2 s).
+- **Même calcul aux 195 centres de pas de la figure 5** : écarts maximaux de 0.049 km/h, 0.050 dB et 0.0005 m/s², l'arrondi du CSV.
+- **Pic de vibrations et creux de vitesse** :
+  - dans la vidéo, 1.73 m/s² à 11:22:13 et 32.8 km/h à 11:22:16, soit 5 images d'écart ;
+  - dans la figure 5, même pas de 10 s ;
+  - conforme.
+- Les 5 images extraites ont été vérifiées à l'œil (`controle_visuel.md`).
+
+**Ce qui a échoué ou reste imparfait**
+
+- **Plan, premier essai.** Avec l'échantillonnage plus fin, l'avancée n'était plus monotone : une sous-vue à 11:09:43 reculait de 33 m, au passage d'une 360° à une photo plate.
+  Corrigé avant le rendu : au début, les 360° restent un recours coûteux (+ 300 m) même là où une photo plate existe. Seules 2 sous-vues changent.
+- **Premier rendu.** Le masque de validité supprimait les bords répétés, mais laissait une couture nette dans le ciel là où une photo alignée s'arrête (image 520).
+  Corrigé par un masque adouci sur 40 px, puis tout a été régénéré par la commande unique.
+- **Téléchargement.** 10 refus HTTP 429 de Panoramax pendant l'étape images (260 fichiers à obtenir pour les vues 360°), tous réessayés avec succès. Les 1 255 photos plates du plan sont en cache, aucune illisible.
+- **Défauts visuels non corrigés** :
+  - Les fondus simples (114 images) superposent deux photos décalées pendant le passage, notamment au freinage, où la photo est une barrière de péage.
+  - Les 360° du début, avec leur tache d'effacement du véhicule au centre, durent maintenant 44 images (1.8 s) au lieu de 7, conséquence de la loi de vitesse au départ.
+- **Reproductibilité** : la commande unique relancée (`--sans-figures`, caches d'images utilisés, 4 min 49 s) redonne le même MP4, le même `incrustations_v2.csv`, le même `plan_v2.csv` et le même `loi_temps_v2.csv`, octet pour octet (SHA-256).

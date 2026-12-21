@@ -9,9 +9,11 @@ Depuis la racine du dépôt :
      (valeurs affichées dans la vidéo ; ce fichier contient des positions et n'est jamais publié) ;
   2. couverture Panoramax, seulement si elle manque : couverture_panoramax.py (trace GPS gardée, requêtes par boîte,
      cache video_test/cache_api/) puis couverture_complete.py (boîtes tronquées réinterrogées, cache video_finale/cache_api/) ;
-  3. hyperlapse_30s.py : plan, images (ne télécharge que les photos absentes du cache), brutes, rendu, crédits ;
-  4. controle_video.py : 5 images extraites du MP4 et comparées au trajet par seconde et à la figure 5
-     -> analyse/2026-12-04/video_finale/controle_video.md.
+  3. hyperlapse_30s.py : plan (loi de temps liée à la vitesse), images (ne télécharge que les photos absentes du cache),
+     brutes (flou, fondus enchaînés, stabilisation), rendu, crédits -> video_finale/hyperlapse_route_4-12_30s_v2.mp4 ;
+  4. controle_video.py : 5 images extraites du MP4 et comparées au trajet par seconde, à une fenêtre de 10 s centrée
+     sur l'image (données recalées) et à la figure 5 -> analyse/2026-12-04/video_finale/controle_video.md
+     (la vérification à l'œil, controle_visuel.md, est écrite à la main et n'est pas touchée).
 Options : --sans-figures (garde le trajet par seconde existant), --sans-controle.
 Data/ n'est que lu. Tout est écrit dans analyse/ (non versionné), sauf outils/video/credits_photos.csv
 (crédits par auteur, sans identifiant de photo ni position) et outils/depouillement/resultats_figures/ (étape 1).
