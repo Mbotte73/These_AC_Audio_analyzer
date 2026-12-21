@@ -183,7 +183,7 @@ def main():
     w(f"- **[Interprétation]** Le matelas à gel semble amplifier les vibrations entre 8 et 20 Hz (rapport de DSP {f_(min(t8))} à {f_(max(t8))}), comme le rapporte "
       "la littérature, mais les deux téléphones n'ont pas été étalonnés l'un par rapport à l'autre : l'effet du matelas et la différence "
       "de capteurs ne sont pas séparables avec ces seules données.")
-    w("- **En attente** : commit des correctifs (diff à valider), fiche remplie du trajet (événements horodatés), présence ou non d'un mannequin.\n")
+    w("- **En attente** : fiche remplie du trajet (événements horodatés), présence ou non d'un mannequin.\n")
 
     # ================================================================== 1
     w("## 1. Bilan du fonctionnement des appareils\n")
@@ -380,7 +380,7 @@ def main():
 
     # ================================================================== 3
     w("\n## 3. Améliorations de l'analyseur HTML\n")
-    w("### 3.1 Implémenté sur `correctif/horodatage` (v1.11), avec tests Playwright\n")
+    w("### 3.1 Implémenté sur `correctif/horodatage` (v1.11), fusionné dans main, avec tests Playwright\n")
     w("Suite complète : **94 tests sur 94 réussis**, dont 16 nouveaux (`tests/horodatage-phyphox-zip.spec.js`, `tests/qualite-recalage.spec.js`) "
       "et 3 adaptés (`vol.spec.js`, `fichier-long.spec.js`, `selection-voies.spec.js`). L'analyseur piloté sur les vraies données : "
       f"analyse du WAV de 24 min en {f_(J['dureeAnalyseS'], 0)} s, {len(J['figures'])} figures exportées, {len(J['erreursPage'])} erreur JavaScript.\n")
