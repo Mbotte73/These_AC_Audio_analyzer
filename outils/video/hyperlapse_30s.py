@@ -34,6 +34,16 @@ Version 2 (21/12, « la ville passe trop vite ») :
   - recadrage de stabilisation 3.5 % (au lieu de 10 %), correction réduite si elle découvrait un bord ;
   - moyennes d'images (flou, fondus) pondérées par un masque de validité adouci sur 40 px : ni bords répétés ni couture ;
   - sorties *_v2* (la version 1, *_final*, n'est pas modifiée).
+Version 3 (21/12) :
+  - ralenti au péage : fenêtre du passage de v10 sous 110 km/h avant le plus fort freinage (arrivée à une barrière de
+    péage) à son retour au-dessus de 110 km/h, à facteur constant pour 4 s à l'écran, transitions douces (log k,
+    smoothstep, 20 s de temps réel) de part et d'autre ; c recalculé pour 28 s de route ;
+  - fondus longs seulement entre photos alignées ; sinon photo tenue puis fondu de 3 images à la limite des paliers,
+    ou passage sec si l'une des deux photos tient 3 images ou moins (fenêtre du péage : sinon presque toutes les images
+    seraient dédoublées) ;
+  - vues 360° du départ recadrées (même taille de sortie) à côté de la zone effacée du câble de la caméra : la vue est
+    recalculée depuis les tuiles sur le champ recadré (même géométrie qu'un recadrage, sans agrandir l'image de 1280 px) ;
+  - sorties *_v3* (versions 1 et 2 non modifiées).
 Usage : python hyperlapse_30s.py [--etapes plan,images,brutes,rendu,credits] [--n-images 200]
 (la commande complète, figures comprises, est regenerer_video.py)
 """
@@ -61,9 +71,9 @@ import hyperlapse_plates as hp  # noqa: E402
 import couverture_panoramax as cp  # noqa: E402
 
 ICI = chemins.FINALE               # dossier de travail et caches (hors dépôt)
-hl.PLAN = "plan_v2.csv"
-NOM = "v2"                         # suffixe des sorties de cette version (version 1 : « final », non modifiée)
-MP4 = "hyperlapse_route_4-12_30s_v2.mp4"
+hl.PLAN = "plan_v3.csv"
+NOM = "v3"                         # suffixe des sorties de cette version (versions 1 « final » et 2 « v2 » non modifiées)
+MP4 = "hyperlapse_route_4-12_30s_v3.mp4"
 vr, vg = hl.vr, hl.vg
 W, H, FPS, NSOUS = hl.W, hl.H, hl.FPS, hl.NSOUS
 N_ROUTE, N_CARTON = 700, 50                     # 28 s de route + 2 s de carton = 30 s
@@ -79,6 +89,11 @@ RECADRAGE = 0.035                               # marge de stabilisation (versio
 EXPOSANT, V_PLANCHER = 1.5, 25.0                # k(t) = c · max(v10, 25 km/h)^1.5
 DUREE_ARRET_ECRAN = 1.5                         # s à l'écran pour l'arrêt avant départ (facteur constant)
 T_TRANSITION = 20.0                             # s de temps réel : passage progressif du facteur de l'arrêt à la loi
+V_PEAGE = 110.0                                 # km/h : fenêtre du ralenti au péage (v10 sous ce seuil autour du freinage)
+DUREE_PEAGE_ECRAN = 4.0                         # s à l'écran pour la fenêtre du péage (facteur constant)
+T_TRANSITION_PEAGE = 20.0                       # s de temps réel de part et d'autre de la fenêtre du péage
+FONDU_COURT = 3                                 # images de fondu entre deux photos non alignées
+MARGE_CABLE = 16                                # px : écart minimal entre le recadrage 360° et la zone effacée
 DT_LOI = 0.05                                   # s, pas d'intégration de la loi
 N_VOISINE = 12                                  # sous-vue sans photo : photo d'une sous-vue voisine à 12 sous-vues au plus
 AUTEURS_EXCLUS = hp.AUTEURS_EXCLUS
@@ -168,6 +183,8 @@ def loi_de_temps(D):
     - loi : k = c · max(v10, V_PLANCHER)^EXPOSANT ;
     - arrêt avant départ [t_arret0, t_arret1] : k constant = durée de l'arrêt / DUREE_ARRET_ECRAN ;
     - après l'arrêt : log k passe de celui de l'arrêt à celui de la loi sur T_TRANSITION s (smoothstep) ;
+    - fenêtre du péage [tp0, tp1] (v10 < V_PEAGE autour du plus fort freinage) : k constant = durée / DUREE_PEAGE_ECRAN,
+      raccordé à la loi par T_TRANSITION_PEAGE s de transition (log k, smoothstep) de chaque côté ;
     - c (bissection) : τ(h1) = N_ROUTE / FPS (28 s)."""
     TR = D["TR"]
     ta0, ta1 = D["t_arret"]
@@ -179,10 +196,25 @@ def loi_de_temps(D):
     ka = (ta1 - ta0) / DUREE_ARRET_ECRAN
     x = np.clip((tg - ta1) / T_TRANSITION, 0, 1)
     w = x * x * (3 - 2 * x)
+    # fenêtre du péage : v10 sous V_PEAGE, autour du plus fort freinage (version 3)
+    TR = D["TR"]
+    t_fr = float(TR["t"][TR["freinage"] == 1][0])
+    i_fr = int(np.searchsorted(tg, t_fr))
+    i_p0 = int(np.flatnonzero(v[:i_fr] >= V_PEAGE)[-1]) + 1          # premier point sous le seuil
+    m = (tg >= t_fr) & (tg <= t_fr + 60)
+    i_cr = int(np.flatnonzero(m)[np.argmin(v[m])])                     # creux de vitesse
+    i_p1 = i_cr + int(np.flatnonzero(v[i_cr:] >= V_PEAGE)[0])          # retour au-dessus du seuil
+    tp0, tp1 = float(tg[i_p0]), float(tg[i_p1])
+    kp = (tp1 - tp0) / DUREE_PEAGE_ECRAN
+    sm = lambda z: z * z * (3 - 2 * z)  # noqa: E731
+    wp = np.where((tg >= tp0) & (tg <= tp1), 1.0,
+                  np.where(tg < tp0, sm(np.clip(1 - (tp0 - tg) / T_TRANSITION_PEAGE, 0, 1)),
+                           sm(np.clip(1 - (tg - tp1) / T_TRANSITION_PEAGE, 0, 1))))
 
     def facteurs(c):
         kv = c * np.maximum(v, V_PLANCHER) ** EXPOSANT
-        return np.where(tg <= ta1, ka, np.exp((1 - w) * math.log(ka) + w * np.log(kv)))
+        lk = np.where(tg <= ta1, math.log(ka), (1 - w) * math.log(ka) + w * np.log(kv))
+        return np.exp((1 - wp) * lk + wp * math.log(kp))
 
     def ecran(k):
         f = 1 / k
@@ -197,7 +229,8 @@ def loi_de_temps(D):
             hi = c
     k = facteurs(c)
     tau = ecran(k)
-    return dict(tg=tg, v=v, k=k, tau=tau, c=c, k_arret=ka, v_interpolees=v_interp,
+    return dict(tg=tg, v=v, k=k, tau=tau, c=c, k_arret=ka, v_interpolees=v_interp, peage=(tp0, tp1), k_peage=kp,
+                creux_peage=float(tg[i_cr]),
                 t_de_tau=lambda q: np.interp(q, tau, tg), k_de_t=lambda t: np.interp(t, tg, k),
                 tau_de_t=lambda t: np.interp(t, tg, tau), v_de_t=lambda t: np.interp(t, tg, v))
 
@@ -236,7 +269,12 @@ def segments_loi(D, LT):
         autoroute=dict(reel_s=round(aut1["reel_s"] + aut2["reel_s"], 1), ecran_s=round(aut1["ecran_s"] + aut2["ecran_s"], 2),
                        avant_freinage=aut1, apres_freinage=aut2,
                        definition="de la fin de la ville à la fin du son, épisode de freinage exclu"),
-        creux_vitesse=dict(heure=vr.hms(tg[i_b], True), v10_kmh=round(float(v[i_b]), 1)))
+        creux_vitesse=dict(heure=vr.hms(tg[i_b], True), v10_kmh=round(float(v[i_b]), 1)),
+        peage=dict(**T(*LT["peage"]), facteur=round(LT["k_peage"], 2),
+                   definition=f"de la première v10 < {V_PEAGE:g} km/h avant le plus fort freinage au retour de v10 à "
+                              f"{V_PEAGE:g} km/h après le creux (facteur constant)"),
+        peage_transitions=dict(**T(LT["peage"][0] - T_TRANSITION_PEAGE, LT["peage"][1] + T_TRANSITION_PEAGE),
+                               definition=f"fenêtre du péage et {T_TRANSITION_PEAGE:g} s de transition de chaque côté"))
     seg["autoroute"]["facteur_moyen"] = round(seg["autoroute"]["reel_s"] / seg["autoroute"]["ecran_s"], 1)
     return seg
 
@@ -629,7 +667,7 @@ def base_plate(u, cad):
 
 PLUME = 40.0                                    # px : le masque de validité passe de 0 à 1 sur 40 px depuis le bord
 EPS_SECOURS = 0.01                              # poids de l'image de secours (bords répétés) là où aucune couche n'est valide
-VERSION_IMAGES = "v2b"                          # entre dans la clé du cache des images (masque adouci)
+VERSION_IMAGES = "v3"                           # entre dans la clé du cache des images
 
 
 def deformer(im, M):
@@ -665,11 +703,9 @@ def fondu(A, B, al, Hm):
     return melange([(At, mA, 1 - al), (Bt, mB, al)], (1 - al) * At + al * Bt)
 
 
-def fondus(plan, n, D):
-    """Pour chaque image : (indice de séquence de photo, indice suivant ou None, al). Les images successives sur la même
-    photo centrale forment un « palier » ; chaque palier a une ancre (son milieu) où la photo est pure, et les images entre
-    deux ancres sont un fondu des deux photos (al = position entre les ancres). Pendant l'arrêt, la photo est tenue
-    (ancre étendue jusqu'à la dernière image de l'arrêt). Un palier d'une image a son ancre sur l'image : pas de fondu."""
+def paliers(plan, n, D):
+    """Paliers : images successives sur la même photo centrale. Chaque palier a une ancre (son milieu) où la photo est
+    pure ; pendant l'arrêt, l'ancre s'étend jusqu'à la dernière image de l'arrêt (photo tenue)."""
     c = [plan[k * NSOUS + 1] for k in range(n)]
     t = np.array([float(r["t_h"]) for r in c])
     arret = (t >= D["t_arret"][0]) & (t <= D["t_arret"][1])
@@ -683,18 +719,36 @@ def fondus(plan, n, D):
         st = [k for k in range(p["a"], p["b"] + 1) if arret[k]]
         p["lo"], p["hi"] = (p["a"], max(st)) if st else ((p["a"] + p["b"]) / 2,) * 2
         p["ligne"] = c[int(round((p["a"] + p["b"]) / 2))]
+    return P, arret
+
+
+def fondus(P, n, aligne):
+    """Pour chaque image : (indice du palier, indice du palier suivant ou None, al). Entre les ancres de deux paliers :
+    - photos alignées (aligne(i, j) vrai) : fondu long, al = position entre les deux ancres ;
+    - sinon (version 3) : photo tenue, puis fondu de FONDU_COURT images centré sur la limite des deux paliers
+      (al = 1/4, 1/2, 3/4 pour 3 images, la moitié sur la 1re image du palier suivant), photo suivante tenue ensuite ;
+      si l'un des deux paliers a FONDU_COURT images ou moins, il n'y a pas la place de tenir la photo : passage sec.
+    Un palier d'une image a son ancre sur l'image. aligne n'est appelé que s'il y a des images entre les deux ancres."""
     out = [None] * n
     for i, p in enumerate(P):
         for k in range(p["a"], p["b"] + 1):
-            if k < p["lo"] and i > 0 and P[i - 1]["id"] and p["id"]:
-                q = P[i - 1]
-                out[k] = (i - 1, i, (k - q["hi"]) / (p["lo"] - q["hi"]))
-            elif k > p["hi"] and i + 1 < len(P) and P[i + 1]["id"] and p["id"]:
-                q = P[i + 1]
+            out[k] = (i, None, 0.0)
+    for i in range(len(P) - 1):
+        p, q = P[i], P[i + 1]
+        ks = [k for k in range(n) if p["hi"] < k < q["lo"]]
+        if not ks or not p["id"] or not q["id"]:
+            continue
+        if aligne(i, i + 1):
+            for k in ks:
                 out[k] = (i, i + 1, (k - p["hi"]) / (q["lo"] - p["hi"]))
-            else:
-                out[k] = (i, None, 0.0)
-    return P, out, arret
+        elif min(p["b"] - p["a"], q["b"] - q["a"]) + 1 <= FONDU_COURT:   # suites trop courtes pour tenir la photo :
+            for k in ks:                                                    # passage sec, sans image dédoublée
+                out[k] = (i, None, 0.0) if k < q["a"] else (i + 1, None, 0.0)
+        else:
+            for k in ks:
+                al = min(max((k - q["a"]) / (FONDU_COURT + 1) + 0.5, 0.0), 1.0)      # 1/4, 1/2, 3/4 autour de q["a"]
+                out[k] = (i, None, 0.0) if al <= 0 else ((i + 1, None, 0.0) if al >= 1 else (i, i + 1, al))
+    return out
 
 
 def couvre(M):
@@ -702,6 +756,122 @@ def couvre(M):
     Mi = cv2.invertAffineTransform(M)
     c = np.array([[0, 0, 1], [W - 1, 0, 1], [W - 1, H - 1, 1], [0, H - 1, 1]], float) @ Mi.T
     return bool((c[:, 0] >= 0).all() and (c[:, 0] <= W - 1).all() and (c[:, 1] >= 0).all() and (c[:, 1] <= H - 1).all())
+
+
+HORIZON_Y = H / 2 + (W / 2) / math.tan(math.radians(hl.HFOV) / 2) * math.tan(math.radians(hl.TANGAGE))   # ≈ 393 px
+
+
+def vue_recadree(r, meta, x0, y0, w, inpaint=True):
+    """hyperlapse.vue (photo 360°) sur le champ [x0, x0 + w] × [y0, y0 + w·H/W] de la vue W × H (mêmes axes, même
+    focale), rendu en W × H directement depuis les tuiles : même cadre que recadrer puis agrandir la vue, sans
+    l'agrandissement de l'image de W px."""
+    from scipy.ndimage import map_coordinates
+    u = r["photo_id"]
+    m = meta[u]
+    cap, az = float(r["cap_route_deg"]), float(r["azimut"])
+    cols_u = sorted(set(json.loads(r["_cols"])))
+    rows = vr.lignes_utiles(m["nrow"])
+    b = hl.bande(u, r["collection"], cols_u, rows, m, inpaint)
+    tw, ws, hs = m["tw_red"], m["ncol"] * m["tw_red"], m["nrow"] * m["tw_red"]
+    f = (W / 2) / math.tan(math.radians(hl.HFOV) / 2)
+    h = w * H / W
+    uu, vv = np.meshgrid(x0 + (np.arange(W) + 0.5) * w / W - W / 2, y0 + (np.arange(H) + 0.5) * h / H - H / 2)
+    p_ = math.radians(hl.TANGAGE)
+    yv, zv = -vv * math.cos(p_) + f * math.sin(p_), vv * math.sin(p_) + f * math.cos(p_)
+    lon = np.arctan2(uu, zv) + math.radians((cap - az + 180) % 360 - 180)
+    lat = np.arctan2(yv, np.hypot(uu, zv))
+    gx_ = ((0.5 + lon / (2 * math.pi)) * ws - 0.5) % ws
+    tcol = np.floor(gx_ / tw).astype(int)
+    pos = {c: i for i, c in enumerate(cols_u)}
+    idx = np.vectorize(lambda c: pos.get(c, -1))(tcol)
+    sx = np.where(idx >= 0, idx * tw + (gx_ - tcol * tw), 0)
+    sy = (0.5 - lat / math.pi) * hs - 0.5 - rows[0] * tw
+    return np.stack([map_coordinates(b[:, :, k].astype(np.float32), [sy, sx], order=1, mode="nearest") for k in range(3)], -1)
+
+
+def zone_effacee(r, meta):
+    """Pixels effacés par inpainting dans la vue 360° (câble devant la caméra et zone traitée autour, toit du véhicule) :
+    différence entre la vue sans et avec effacement, élargie de MARGE_CABLE px. Renvoie le masque et la colonne du câble
+    (colonne la plus effacée entre 40 et 560 px de haut)."""
+    a, b = hl.vue(r, meta, inpaint=False), hl.vue(r, meta)
+    d = (np.abs(a - b).sum(2) > 12).astype(np.uint8)
+    d = cv2.morphologyEx(d, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    d = cv2.dilate(d, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * MARGE_CABLE + 1, 2 * MARGE_CABLE + 1)))
+    return d, int(np.argmax(d[40:560].mean(0)))
+
+
+def cadres_libres(d, xc, w, cote, dy_max=120):
+    """Cadres 16:9 de largeur w sans pixel effacé, du côté `cote` de la colonne du câble xc, horizon à 54.6 % de la
+    hauteur du cadre à dy_max px près. Renvoie (x0, y0) le plus proche du centre de l'image, ou None."""
+    w = int(w)
+    h = int(round(w * H / W))
+    S = np.pad(d.astype(np.int64).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    y0s = np.arange(0, H - h + 1, 2)
+    x0s = np.arange(0, W - w + 1, 2)
+    if not len(y0s) or not len(x0s):
+        return None
+    Y, X = np.meshgrid(y0s, x0s, indexing="ij")
+    R = S[Y + h, X + w] - S[Y, X + w] - S[Y + h, X] + S[Y, X]
+    ystar = HORIZON_Y - 0.546 * h
+    ok = (R == 0) & (np.abs(Y - ystar) <= dy_max) & ((X >= xc) if cote == "droite" else (X + w <= xc))
+    if not ok.any():
+        return None
+    cout = np.where(ok, np.abs(X - (W - w) / 2) + 0.5 * np.abs(Y - ystar), np.inf)
+    j = np.unravel_index(np.argmin(cout), cout.shape)
+    return int(X[j]), int(Y[j])
+
+
+def recadrages_360(P, meta, idx):
+    """Recadrage 16:9 de chaque palier 360° (indices idx, dans l'ordre) hors des pixels effacés (zone_effacee).
+    - pour chaque côté du câble, plus grande largeur possible (pas de 8 px) ;
+    - côté : un seul changement de côté sur la suite, choisi pour garder les cadres les plus larges ;
+    - largeur lissée (minimum glissant sur 5 paliers puis moyenne sur 5), jamais au-delà de la largeur possible ;
+    - position : la plus proche du centre de l'image, horizon à 54.6 % de la hauteur du cadre (comme la vue entière)."""
+    Z = [zone_effacee(P[i]["ligne"], meta) for i in idx]
+    n = len(idx)
+    dispo = {}
+    for cote in ("droite", "gauche"):
+        L = []
+        for d, xc in Z:
+            w_ok = 0
+            for w in range(W, 199, -8):
+                if cadres_libres(d, xc, w, cote) is not None:
+                    w_ok = w
+                    break
+            L.append(w_ok)
+        dispo[cote] = np.array(L, float)
+    best = None
+    for premier, second in (("droite", "gauche"), ("gauche", "droite")):
+        for sw in range(n + 1):
+            wv = np.r_[dispo[premier][:sw], dispo[second][sw:]]
+            if (wv < 200).any():
+                continue
+            cout = float(np.sum(1 / wv))
+            if best is None or cout < best[0]:
+                best = (cout, premier, second, sw)
+    _, premier, second, sw = best
+    cote = [premier if j < sw else second for j in range(n)]
+    wd = np.array([dispo[cote[j]][j] for j in range(n)])
+    wl = wd.copy()
+    for seg in (list(range(0, sw)), list(range(sw, n))):
+        if not seg:
+            continue
+        x = wd[seg]
+        mn = np.array([x[max(0, j - 2):j + 3].min() for j in range(len(x))])
+        av = np.array([mn[max(0, j - 2):j + 3].mean() for j in range(len(x))])
+        wl[seg] = np.minimum(av, x)
+    out = {}
+    for j, i in enumerate(idx):
+        d, xc = Z[j]
+        w = int(wl[j]) // 2 * 2
+        pos = cadres_libres(d, xc, w, cote[j])
+        while pos is None:                               # grille de 2 px : réduire jusqu'à trouver un cadre libre
+            w -= 8
+            pos = cadres_libres(d, xc, w, cote[j])
+        out[i] = dict(photo_id=P[i]["id"], images=[P[i]["a"], P[i]["b"]], colonne_cable=xc, cote=cote[j],
+                      largeur_possible=int(wd[j]), x0=pos[0], y0=pos[1], largeur=w, agrandissement=round(W / w, 3),
+                      pixels_effaces_dans_le_cadre=int(d[pos[1]:pos[1] + round(w * H / W), pos[0]:pos[0] + w].sum()))
+    return out
 
 
 def etape_brutes(n_images=None):
@@ -713,10 +883,13 @@ def etape_brutes(n_images=None):
         plan, meta = hl.plan_avec_colonnes()
     (ICI / f"brutes_{NOM}").mkdir(exist_ok=True)
     (ICI / f"sous_vues_{NOM}").mkdir(exist_ok=True)
-    stats = dict(images_flou_1=0, images_flou_2=0, images_flou_3=0, alignements_rejetes=0, images_fondu=0, fondus_alignes=0,
-                 fondus_simples=0, paires_fondu=0, paires_fondu_alignees=0, images_tenues_arret=0, images_eric_recadrees=0,
+    stats = dict(images_flou_1=0, images_flou_2=0, images_flou_3=0, alignements_rejetes=0, images_fondu=0, fondus_longs_alignes=0,
+                 fondus_courts_non_alignes=0, paires_fondu=0, paires_fondu_alignees=0, images_tenues_arret=0, images_eric_recadrees=0,
                  images_cadre_fixe=0, images_360=0)
-    P, F, arret = fondus(plan, n, D)
+    P, arret = paliers(plan, n, D)
+    idx360 = [i for i, p in enumerate(P) if p["id"] and p["ligne"]["est_360"] == "True"]
+    rec = recadrages_360(P, meta, idx360) if idx360 else {}
+    (ICI / f"recadrages_360_{NOM}.json").write_text(json.dumps(list(rec.values()), ensure_ascii=False, indent=1), encoding="utf-8")
     imgs, seq_c = [], []
     fnb = ICI / f"sous_vues_{NOM}" / "photos_par_image.json"
     nbs = json.loads(fnb.read_text(encoding="utf-8")) if fnb.exists() else {}
@@ -728,8 +901,11 @@ def etape_brutes(n_images=None):
             if len(cache_im) > 6:
                 cache_im.pop(next(iter(cache_im)))
             r = P[i]["ligne"]
-            cache_im[i] = (np.clip(hl.vue(r, meta), 0, 255).astype(np.uint8) if r["est_360"] == "True"
-                           else base_plate(r["photo_id"], cadre(r)))
+            if r["est_360"] == "True":                   # vue avant recadrée à côté de la zone effacée (version 3)
+                q = rec[i]
+                cache_im[i] = np.clip(vue_recadree(r, meta, q["x0"], q["y0"], q["largeur"]), 0, 255).astype(np.uint8)
+            else:
+                cache_im[i] = base_plate(r["photo_id"], cadre(r))
         return cache_im[i]
 
     def homog(i, j):
@@ -740,6 +916,7 @@ def etape_brutes(n_images=None):
             stats["paires_fondu_alignees"] += Hm is not None
         return cache_H[(i, j)]
 
+    F = fondus(P, n, lambda i, j: homog(i, j) is not None)
     for k in range(n):
         sv = plan[k * NSOUS:(k + 1) * NSOUS]
         c = sv[1]
@@ -758,12 +935,15 @@ def etape_brutes(n_images=None):
             cle = f"{VERSION_IMAGES}:{k}:{P[i]['id']}>{P[j]['id']}@{al:.5f}"
         else:
             cle = f"{VERSION_IMAGES}:{k}:{'/'.join(x['photo_id'] for x in sv)}"
+        for q_ in (i, j):                                # recadrage 360° dans la clé : changé, l'image est recalculée
+            if q_ in rec:
+                cle += f"|{rec[q_]['x0']},{rec[q_]['y0']},{rec[q_]['largeur']}"
         if f.exists() and cle in nbs:
             imgs.append(np.asarray(Image.open(f).convert("RGB")))
             e = nbs[cle]
             if e[0] == "fondu":
                 stats["images_fondu"] += 1
-                stats["fondus_alignes" if e[1] else "fondus_simples"] += 1
+                stats["fondus_longs_alignes" if e[1] else "fondus_courts_non_alignes"] += 1
             else:
                 stats[f"images_flou_{e[0]}"] += 1
                 stats["alignements_rejetes"] += e[1]
@@ -772,10 +952,10 @@ def etape_brutes(n_images=None):
             Hm = homog(i, j)
             im = np.clip(fondu(image_palier(i), image_palier(j), al, Hm), 0, 255).astype(np.uint8)
             stats["images_fondu"] += 1
-            stats["fondus_alignes" if Hm is not None else "fondus_simples"] += 1
+            stats["fondus_longs_alignes" if Hm is not None else "fondus_courts_non_alignes"] += 1
             nbs[cle] = ("fondu", int(Hm is not None))
-        elif c["est_360"] == "True":                     # vue avant (hyperlapse.vue) de la sous-vue centrale seule :
-            im = np.clip(hl.vue(c, meta), 0, 255).astype(np.uint8)   # la moyenne de 360° non alignées dédouble l'image
+        elif c["est_360"] == "True":                     # vue avant recadrée du palier seule : la moyenne de 360° non
+            im = image_palier(i)                         # alignées dédouble l'image
             stats["images_flou_1"] += 1
             nbs[cle] = (1, 0)
         else:                                            # flou de mouvement : photos des sous-vues alignées sur la centrale

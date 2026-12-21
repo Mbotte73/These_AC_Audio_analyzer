@@ -1,10 +1,48 @@
 # Hyperlapse « vue de la route » du trajet du 4/12/2026
 
-Code de la vidéo de 30 s (version 2 : `hyperlapse_route_4-12_30s_v2.mp4`) du trajet de l'ambulance du 4/12/2026 : photos de rue libres de Panoramax le long de la trace GPS,
+Code de la vidéo de 30 s (version 3 : `hyperlapse_route_4-12_30s_v3.mp4`) du trajet de l'ambulance du 4/12/2026 : photos de rue libres de Panoramax le long de la trace GPS,
 avec l'heure, la vitesse, le bruit dans la cellule et les vibrations mesurés pendant le trajet.
 
 Ce dossier ne contient que du code et la liste des crédits. Les mesures (`Data/`), la trace GPS, les photos, les caches et la
 vidéo restent hors du dépôt, dans `analyse/` (positions GPS et photos de tiers).
+
+## Version 3 (21/12) : ralenti au péage, fondus courts, 360° recadrées
+
+Vidéo : `hyperlapse_route_4-12_30s_v3.mp4`, sorties `*_v3*`. Les versions 1 et 2 restent en place, non modifiées.
+
+**Ralenti au péage.** Le plus fort freinage (11:22:11) est l'arrivée à une barrière de péage.
+- Fenêtre : du passage de v10 sous 110 km/h avant le freinage à son retour au-dessus de 110 km/h après le creux.
+- Ici : **11:21:52.3 → 11:22:44.3**, soit **52.0 s** réelles, **4.00 s** à l'écran (100 images), au facteur constant **× 13.0**.
+- De part et d'autre, transition douce (log k, smoothstep) sur 20 s de temps réel. Fenêtre et transitions : 92.0 s réelles, 5.44 s à l'écran.
+- Ailleurs, la loi en vitesse^1.5 reste appliquée, avec c recalculé pour 28 s de route : **c = 0.06316**.
+
+| vitesse | 30 km/h | 50 km/h | 90 km/h | 130 km/h |
+| --- | --- | --- | --- | --- |
+| facteur v3 | × 10.4 | × 22.3 | × 53.9 | **× 93.6** |
+| facteur v2 | × 9.1 | × 19.5 | × 47.1 | × 81.8 |
+
+| tronçon | à l'écran, v3 | à l'écran, v2 |
+| --- | --- | --- |
+| arrêt avant départ | 1.50 s | 1.50 s |
+| ville | 6.80 s | 7.72 s |
+| autoroute (épisode de freinage exclu) | 15.01 s | 16.68 s |
+| épisode de freinage (11:21:48.2 → 11:22:50.3) | 4.70 s | 2.10 s |
+| fenêtre du péage (11:21:52.3 → 11:22:44.3) | 4.00 s | 1.96 s |
+
+Les tronçons sont définis comme en version 2 (voir plus bas).
+
+**Fondus.**
+- Fondu long, d'une ancre à l'autre, seulement entre deux photos alignées par homographie.
+- Sinon : la photo est tenue, puis un fondu de 3 images (1/4, 1/2, 3/4) passe à la suivante, à la limite des deux suites d'images.
+- Si l'une des deux photos tient 3 images ou moins, il n'y a pas la place de la tenir : passage sec, sans fondu.
+  Un premier essai de la version 3 sans cette règle dédoublait presque toutes les images de la fenêtre du péage : la plupart des photos n'y tiennent que 2 ou 3 images.
+
+**Vues 360° du départ recadrées.** Ces vues avaient au centre une tache : l'effacement par inpainting du câble qui pend devant la caméra de prise de vue, et de la zone traitée autour.
+- La zone effacée de chaque vue est la différence entre la vue sans et avec effacement, élargie de 16 px.
+- Le cadre est le plus grand 16:9 sans aucun pixel effacé, d'un côté du câble, horizon à la même hauteur relative que dans la vue entière.
+- Le côté change une fois au plus sur la suite. La largeur est lissée d'une image à l'autre.
+- Même taille de sortie (1280 × 720). La vue est recalculée depuis les tuiles sur le champ recadré : même cadre qu'un recadrage, sans agrandir l'image de 1280 px.
+- Les cadres sont dans `video_finale/recadrages_360_v3.json`.
 
 ## Version 2 (21/12) : accéléré lié à la vitesse
 
@@ -102,7 +140,7 @@ Polices : Segoe UI (Windows).
 | Fichier | Rôle |
 | --- | --- |
 | `regenerer_video.py` | Commande unique |
-| `hyperlapse_30s.py` | Plan (loi de temps), images, fondus, stabilisation, rendu, carton, crédits ; sorties `*_v2*` |
+| `hyperlapse_30s.py` | Plan (loi de temps), images, fondus, recadrage des 360°, stabilisation, rendu, carton, crédits ; sorties `*_v3*` |
 | `controle_video.py` | Contrôle des valeurs affichées et de la loi de temps (`controle_video.md`) |
 | `hyperlapse.py`, `hyperlapse_plates.py` | Fonctions communes : vues 360°, masques, alignement, stabilisation, couleurs |
 | `video_route.py`, `couverture_panoramax.py`, `couverture_complete.py` | Vidéo test et couverture Panoramax : fonctions de base et requêtes |

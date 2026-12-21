@@ -1,17 +1,18 @@
 # -*- coding: utf-8 -*-
-"""Contrôle de l'hyperlapse (version 2) : valeurs affichées contre les données, loi de temps.
+"""Contrôle de l'hyperlapse (version 3) : valeurs affichées contre les données, loi de temps.
 
-1. 5 images extraites du MP4 (ville, ralentissement de 11:11:30, une minute d'autoroute stable, plus fort freinage,
-   dernière image avant le carton) -> video_finale/controle_v2/*.png ; pour chacune :
-   - texte affiché (journal du rendu, incrustations_v2.csv) contre un recalcul indépendant à partir du trajet par seconde ;
+1. 6 images extraites du MP4 (ville, ralentissement de 11:11:30, une minute d'autoroute stable, entrée du ralenti du
+   péage, creux de vitesse au péage, dernière image avant le carton) -> video_finale/controle_<NOM>/*.png ; pour chacune :
+   - texte affiché (journal du rendu, incrustations_<NOM>.csv) contre un recalcul indépendant à partir du trajet par seconde ;
    - tolérance (< 1 dB, < 0.05 m/s²) contre une fenêtre de 10 s CENTRÉE sur l'image, calculée avec les règles de la
      figure 5 directement sur les données recalées de figures_these.calc_0412 (points GPS, secondes de son, secondes
      d'accéléromètre), sans passer par le trajet par seconde ;
    - pas fixe de 10 s de la figure 5 le plus proche : pour information (décalé de l'image de 5 s au plus) ;
-   - facteur affiché contre la loi recalculée ici ;
+   - facteur affiché contre la loi recalculée ici (hors arrêt, fenêtre du péage et transitions) ou contre le facteur
+     constant de la fenêtre du péage (durée de la fenêtre / 4 s) ;
 2. même calcul que la vidéo (hyperlapse_30s.valeurs_10s) aux centres des 195 pas de la figure 5 : doit redonner la figure 5 ;
 3. pic de vibrations et creux de vitesse autour du plus fort freinage ;
-4. loi de temps : durées à l'écran (arrêt, ville, autoroute, freinage), facteurs.
+4. loi de temps : durées à l'écran (arrêt, ville, autoroute, freinage, péage), facteurs ; images dans la fenêtre du péage.
 Sortie : analyse/2026-12-04/video_finale/controle_video.md (régénéré à chaque fois). La vérification à l'œil est
 écrite à la main dans controle_visuel.md, que ce script ne touche pas.
 Usage : python controle_video.py
@@ -117,11 +118,19 @@ def main():
                 best = (s, i, float(w.mean()))
     s_aut, i_aut, v_aut = best
     t_aut = tT[i_aut] + 29.5
+    seg = loi["segments"]
+    jour = datetime.fromtimestamp(tT[0]).date()
+    ep = lambda x: datetime.combine(jour, datetime.strptime(x.replace(",", "."), "%H:%M:%S.%f").time()).timestamp()  # noqa: E731
+    tp0, tp1 = ep(seg["peage"]["debut"]), ep(seg["peage"]["fin"])
+    t_creux = ep(seg["creux_vitesse"]["heure"])
     cibles = [("Ville (départ + 30 s)", t_dep + 30), ("Ralentissement de 11:11:30", t_1130),
               (f"Autoroute stable ({hh(tT[i_aut] - 0.5, 0)} → {hh(tT[i_aut] + 59.5, 0)}, {v_aut:.1f} km/h, écart-type {s_aut:.1f} km/h)", t_aut),
-              ("Plus fort freinage", t_fr), ("Dernière image avant le carton", None)]
-    # loi recalculée ici : k = c · max(v10, 25)^1.5 après la transition (v10 = vitesse du recalcul indépendant)
+              (f"Entrée du ralenti du péage ({hh(tp0)})", tp0), (f"Creux de vitesse au péage ({hh(t_creux)})", t_creux),
+              ("Dernière image avant le carton", None)]
+    # loi recalculée ici : k = c · max(v10, 25)^1.5 hors arrêt, transitions et fenêtre du péage (v10 = recalcul indépendant) ;
+    # dans la fenêtre du péage : facteur constant = durée de la fenêtre / 4 s
     t_fin_tr = t_dep + h30.T_TRANSITION
+    k_peage = (tp1 - tp0) / h30.DUREE_PEAGE_ECRAN
     dos = FIN / f"controle_{h30.NOM}"
     dos.mkdir(exist_ok=True)
     lignes, ok_tout = [], True
@@ -139,12 +148,17 @@ def main():
         dv, dl, da = num(r["vitesse_kmh"]) - Vb, num(r["LAeq_dBA"]) - Lb, num(r["a_v_ms2"]) - Ab
         okc = abs(dl) < SEUIL_DB and abs(da) < SEUIL_AV
         kf = num(r["facteur"])
-        k_ind = loi["c"] * max(V, h30.V_PLANCHER) ** h30.EXPOSANT if tk > t_fin_tr else np.nan
+        if tp0 <= tk <= tp1:
+            k_ind, k_nat = k_peage, "péage"
+        elif tk <= t_fin_tr or tp0 - h30.T_TRANSITION_PEAGE < tk < tp1 + h30.T_TRANSITION_PEAGE:
+            k_ind, k_nat = np.nan, "transition"
+        else:
+            k_ind, k_nat = loi["c"] * max(V, h30.V_PLANCHER) ** h30.EXPOSANT, "loi"
         okf = r["facteur_affiche"] == f"× {h30.facteur_affiche(kf)}" and (np.isnan(k_ind) or abs(k_ind / kf - 1) < 0.01)
         ok_tout &= all(eg)
         lignes.append(dict(nom=nom, k=k, tk=tk, img=img.name, aff=aff, heure=r["heure_affichee"], V=V, L=L, A=A, eg=eg,
                            b=(Vb, Lb, Ab), ec=(dv, dl, da), okc=okc, j5=j5, d5=tk - c5[j5], f5=(V5[j5], L5[j5], A5[j5]),
-                           repere=r["repere_freinage"], kf=kf, kaff=r["facteur_affiche"], k_ind=k_ind, okf=okf))
+                           repere=r["repere_freinage"], kf=kf, kaff=r["facteur_affiche"], k_ind=k_ind, okf=okf, k_nat=k_nat))
     # même calcul que la vidéo aux centres des pas de la figure 5
     X = h30.valeurs_10s(h30.lire_trajet(), c5)
     ex = [np.nanmax(np.abs(X[:, i] - ref)) for i, ref in enumerate((V5, L5, A5))]
@@ -161,12 +175,14 @@ def main():
     k_glob = int(np.nanargmax(a10))
     pic_ok = abs(tj[ka] - tj[kv]) <= 10 and j5a == j5v
     kc = np.array([num(r["facteur"]) for r in LT])
-    seg = loi["segments"]
+    t_lt = np.array([num(r["t_huawei_epoch_s"]) for r in LT])
+    n_peage = int(np.sum((t_lt >= tp0) & (t_lt <= tp1)))
+    kc_peage = kc[(t_lt >= tp0) & (t_lt <= tp1)]
     facteurs_ok = all(l_["okf"] for l_ in lignes)
 
     o = []
     w = o.append
-    w("# Contrôle de la vidéo (version 2)\n")
+    w(f"# Contrôle de la vidéo (version {h30.NOM.lstrip('v')})\n")
     w(f"Produit le {datetime.now():%d/%m/%Y %H:%M} par `outils/video/controle_video.py`. Vidéo : `{mp4.name}` "
       f"({mp4.stat().st_size / 1e6:.1f} Mo), {q['images']} images de route + {q['images_carton']} de carton à 25 i/s = {q['duree_s']:.0f} s ; "
       f"plage {pj['debut_huawei'].replace(',', '.')} → {pj['fin_huawei'].replace(',', '.')} (heure Huawei) ; loi de temps "
@@ -177,19 +193,19 @@ def main():
       "moyennes sur les secondes dont le centre est à moins de 5 s de l'instant de l'image (10 s de temps réel), règles de la "
       "figure 5. Heure affichée : instant central de l'image, tronqué à la seconde. La vérification à l'œil est dans "
       "`controle_visuel.md` (écrit à la main, non régénéré).\n")
-    w("## 1. Cinq images extraites du MP4\n")
+    w(f"## 1. {len(lignes)} images extraites du MP4\n")
     w(f"Images dans `controle_{h30.NOM}/`. « Affiché » = texte incrusté (journal du rendu) ; « recalculé » = moyenne sur 10 s refaite "
       f"ici à partir du trajet par seconde ; « fenêtre centrée » = règles de la figure 5 appliquées aux données recalées sur "
       f"[image − 5 s, image + 5 s[ ; tolérance : moins de {SEUIL_DB:g} dB et {SEUIL_AV:g} m/s² entre la valeur affichée (non arrondie) "
       f"et la fenêtre centrée. Facteur « recalculé » : c · max(v10, 25)^1.5 avec la vitesse recalculée (sans objet pendant "
-      f"l'arrêt et la transition).\n")
+      f"l'arrêt, les transitions et la fenêtre du péage) ; dans la fenêtre du péage, facteur constant = durée de la fenêtre / 4 s.\n")
     w("| image | instant (Huawei) | heure affichée | facteur affiché (loi ; recalculé) | vitesse affichée / recalculée / fenêtre centrée | "
       "bruit affiché / recalculé / fenêtre centrée | vibrations affichées / recalculées / fenêtre centrée | écart à la fenêtre centrée "
       "(km/h ; dB ; m/s²) | affiché = recalculé | dans la tolérance |")
     w("|---|---|---|---|---|---|---|---|---|---|")
     for l_ in lignes:
         Vb, Lb, Ab = l_["b"]
-        ki = "transition" if np.isnan(l_["k_ind"]) else f"{l_['k_ind']:.2f}"
+        ki = "transition" if np.isnan(l_["k_ind"]) else (f"{l_['k_ind']:.2f}" + (" (fenêtre du péage)" if l_["k_nat"] == "péage" else ""))
         w(f"| {l_['nom']} : n° {l_['k']} (`{l_['img']}`) | {hh(l_['tk'])} | {l_['heure']} | {l_['kaff']} ({l_['kf']:.2f} ; {ki}) | "
           f"{l_['aff'][0]} / {l_['V']:.2f} / {Vb:.2f} | {l_['aff'][1]} / {l_['L']:.2f} / {Lb:.2f} | {l_['aff'][2]} / {l_['A']:.3f} / {Ab:.3f} | "
           f"{l_['ec'][0]:+.2f} ; {l_['ec'][1]:+.3f} ; {l_['ec'][2]:+.4f} | "
@@ -198,8 +214,8 @@ def main():
     n_hors = sum(not l_["okc"] for l_ in lignes)
     w(f"Toutes les valeurs affichées (heure, facteur, vitesse, bruit, vibrations) sont égales, à l'arrondi d'affichage, au recalcul "
       f"indépendant : **{'oui' if ok_tout and facteurs_ok else 'NON'}**. Écart à la fenêtre centrée dans la "
-      f"tolérance sur les 5 images : **{'oui' if not n_hors else f'NON ({n_hors} image(s))'}**. Repère « plus fort freinage » visible "
-      f"sur l'image du freinage : {'oui' if lignes[3]['repere'] == '1' else 'NON'}.\n")
+      f"tolérance sur les {len(lignes)} images : **{'oui' if not n_hors else f'NON ({n_hors} image(s))'}**. Repère « plus fort freinage » "
+      f"visible sur l'image du creux de vitesse au péage : {'oui' if lignes[4]['repere'] == '1' else 'NON'}.\n")
     w("Les petits écarts à la fenêtre centrée viennent de ce que la vidéo agrège des secondes entières du trajet par seconde "
       "(grille de la figure 5), alors que la fenêtre centrée coupe les données à l'instant exact de l'image.\n")
     w("Pas fixe de 10 s de la figure 5 le plus proche, pour information (il peut être décalé de l'image de 5 s au plus ; en phase "
@@ -229,6 +245,8 @@ def main():
     w(f"Facteur instantané {loi['formule']} avec v10 la vitesse GPS sur 10 s centrées ; c = {loi['c']:.5f}, choisi pour que la route "
       f"dure {loi['route_ecran_s']:.2f} s à l'écran (+ 2 s de carton). Arrêt avant départ à facteur constant {loi['k_arret']:.2f}, "
       f"puis passage progressif vers la loi sur {loi['transition_reel_s']:g} s de temps réel.\n")
+    w(f"Fenêtre du péage : {seg['peage']['debut'].replace(',', '.')} → {seg['peage']['fin'].replace(',', '.')}, "
+      f"{seg['peage']['reel_s']:.1f} s réelles, {seg['peage']['ecran_s']:.2f} s à l'écran, facteur constant {seg['peage']['facteur']:.2f}.\n")
     w("| vitesse | 30 km/h | 50 km/h | 90 km/h | 130 km/h |")
     w("|---|---|---|---|---|")
     fa = loi["facteur_a"]
@@ -236,17 +254,21 @@ def main():
     w("| tronçon | heures (Huawei) | durée réelle | durée à l'écran | facteur moyen |")
     w("|---|---|---|---|---|")
     for cle, nom in (("arret", "Arrêt avant départ"), ("ville", "Ville"), ("autoroute", "Autoroute (freinage exclu)"),
+                     ("peage", "Fenêtre du péage (facteur constant)"), ("peage_transitions", "Fenêtre du péage et ses transitions"),
                      ("freinage", "Freinage (jusqu'au creux de vitesse)"), ("freinage_episode", "Épisode de freinage (jusqu'au retour à 120 km/h)")):
         s_ = seg[cle]
         hs = (f"{s_['debut']} → {s_['fin']}" if "debut" in s_ else
               f"{s_['avant_freinage']['debut']} → {s_['avant_freinage']['fin']} et {s_['apres_freinage']['debut']} → {s_['apres_freinage']['fin']}")
         w(f"| {nom} | {hs.replace(',', '.')} | {s_['reel_s']:.1f} s | {s_['ecran_s']:.2f} s | × {s_['facteur_moyen']:.1f} |")
     w("")
-    noms = dict(ville="ville", autoroute="autoroute", freinage="freinage", freinage_episode="épisode de freinage")
+    noms = dict(ville="ville", autoroute="autoroute", freinage="freinage", freinage_episode="épisode de freinage",
+                peage="fenêtre du péage", peage_transitions="fenêtre du péage et transitions")
     w("Définitions :\n")
     for k_, n_ in noms.items():
         w(f"- {n_} : {seg[k_]['definition'].replace('>=', '≥')} ;")
     w("")
+    w(f"Images de route dans la fenêtre du péage : {n_peage} ({h30.DUREE_PEAGE_ECRAN:g} s × 25 i/s = {h30.DUREE_PEAGE_ECRAN * 25:g}) ; "
+      f"facteur de ces images : {kc_peage.min():.3f} à {kc_peage.max():.3f} (durée de la fenêtre / 4 s = {k_peage:.3f}).\n")
     w(f"Images de route pendant l'arrêt avant départ : {pj['images_pendant_arret']} (1.5 s × 25 i/s = 37.5). Facteur des images : "
       f"{kc.min():.2f} à {kc.max():.2f} ; facteurs affichés : {', '.join('× ' + str(x) for x in q['facteurs_affiches'])}.\n")
     (FIN / "controle_video.md").write_text("\n".join(o) + "\n", encoding="utf-8")

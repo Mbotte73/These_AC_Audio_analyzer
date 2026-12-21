@@ -321,3 +321,70 @@ Demande : la ville passait trop vite (3.5 s à facteur constant). Commit de la r
   - Les fondus simples (114 images) superposent deux photos décalées pendant le passage, notamment au freinage, où la photo est une barrière de péage.
   - Les 360° du début, avec leur tache d'effacement du véhicule au centre, durent maintenant 44 images (1.8 s) au lieu de 7, conséquence de la loi de vitesse au départ.
 - **Reproductibilité** : la commande unique relancée (`--sans-figures`, caches d'images utilisés, 4 min 49 s) redonne le même MP4, le même `incrustations_v2.csv`, le même `plan_v2.csv` et le même `loi_temps_v2.csv`, octet pour octet (SHA-256).
+
+### Retouche : version 3 (21/12, soir)
+
+Demande en trois points : ralenti au péage, fin des fondus dédoublés, vues 360° sans la tache d'effacement.
+- Commit sur `outils/depouillement`, poussé.
+- Versions 1 et 2 conservées, non modifiées : MP4, fichiers `*_final*`, `*_v2*`, copies `*_v1.*` et `*_v2.*` des documents.
+
+**Ce qui a été fait**
+
+1. **Ralenti au péage.** Le plus fort freinage (11:22:11) est l'arrivée à une barrière de péage.
+   - Fenêtre : du passage de la vitesse lissée (v10) sous 110 km/h avant 11:22 à son retour au-dessus de 110 km/h, soit **11:21:52.3 → 11:22:44.3**.
+   - Durée réelle **52.0 s**, durée à l'écran **4.00 s** (100 images), facteur constant **× 13.0**.
+   - Transitions douces (log k, smoothstep) de 20 s de temps réel de chaque côté. Fenêtre et transitions : 92.0 s réelles, 5.44 s à l'écran.
+   - Ailleurs, loi en vitesse^1.5 avec **c = 0.06316** (v2 : 0.05522), toujours 28 s de route.
+   - **Facteur à 130 km/h : × 93.6** (v2 : × 81.8). Facteur à 30 km/h : × 10.4 ; à 50 km/h : × 22.3.
+
+   | Tronçon | À l'écran, v3 | À l'écran, v2 |
+   | --- | --- | --- |
+   | Ville | 6.80 s | 7.72 s |
+   | Autoroute (épisode de freinage exclu) | 15.01 s | 16.68 s |
+   | Fenêtre du péage | 4.00 s | 1.96 s |
+   | Épisode de freinage | 4.70 s | 2.10 s |
+
+2. **Fondus.**
+   - Entre photos alignées par homographie : fondu long, comme en v2.
+   - Entre photos non alignées : la photo est tenue, puis un fondu de 3 images passe à la suivante.
+   - Si l'une des deux photos tient 3 images ou moins : passage sec (voir plus bas).
+   - Résultat : 31 images de fondu, dont 22 entre photos alignées et 9 en fondu court. En v2, il y avait 136 fondus, dont 114 simples et dédoublés.
+3. **Vues 360° du départ** (images 58 à 95, 35 photos). La tache est l'effacement du câble qui pend devant la caméra de prise de vue.
+   - Recadrage, même taille de sortie : le plus grand cadre 16:9 sans pixel effacé, d'un côté du câble.
+   - La vue est recalculée depuis les tuiles sur le champ recadré.
+   - Résultat : 0 pixel effacé dans les cadres, agrandissement de × 1.39 à × 2.39.
+4. **Commande unique** lancée de bout en bout : 9 min 24 s, toutes photos en cache.
+   - **MP4** : `analyse/2026-12-04/video_finale/hyperlapse_route_4-12_30s_v3.mp4`, 31 187 826 octets (31.2 Mo), 30 s.
+   - Copie : `C:\Users\marlo\Desktop\hyperlapse_route_4-12_30s_v3.mp4`, même SHA-256. v1 et v2 sur le Bureau ne sont pas écrasées.
+   - Reproductibilité : la commande relancée (`--sans-figures`, 8 min 26 s) redonne le même MP4, le même `incrustations_v3.csv`, le même `plan_v3.csv` et le même `loi_temps_v3.csv`, octet pour octet.
+
+**Contrôle** (`controle_video.md`, 6 images)
+
+| Image | Heure | Facteur | Vitesse | Bruit | Vibrations | Écart à la fenêtre centrée (dB ; m/s²) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Ville, départ + 30 s (n° 87) | 11:09:39 | × 10 | 30 km/h | 64.1 dB(A) | 0.49 m/s² | −0.000 ; −0.0000 |
+| Ralentissement de 11:11:30 (n° 169) | 11:11:30 | × 20 | 49 km/h | 67.0 dB(A) | 0.46 m/s² | −0.000 ; +0.0000 |
+| Autoroute stable (n° 542) | 11:24:19 | × 95 | 130 km/h | 74.3 dB(A) | 0.78 m/s² | +0.000 ; +0.0000 |
+| Entrée du ralenti du péage (n° 404) | 11:21:52 | × 13 | 110 km/h | 75.0 dB(A) | 1.48 m/s² | +0.123 ; −0.0000 |
+| Creux de vitesse au péage (n° 448) | 11:22:15 | × 13 | 34 km/h | 75.0 dB(A) | 1.72 m/s² | −0.005 ; +0.0000 |
+| Dernière avant le carton (n° 699) | 11:33:40 | × 90 | 127 km/h | 75.1 dB(A) | 0.45 m/s² | +0.000 ; +0.0000 |
+
+- **Affiché = recalculé** sur les 6 images : heure, facteur, vitesse, bruit et vibrations. Les 6 images sont dans la tolérance par rapport à la fenêtre centrée.
+- **Fenêtre du péage** : 100 images, toutes au facteur 13.000 (= 52.0 s / 4 s).
+- **Figure 5** : même calcul aux 195 centres de pas, écarts maximaux de 0.049 km/h, 0.050 dB et 0.0005 m/s².
+- **Pic de vibrations et creux de vitesse** : 1.73 m/s² à 11:22:13.6 et 32.8 km/h à 11:22:15.6, soit 4 images d'écart ; même pas de la figure 5. Conforme.
+- **Vérifié à l'œil** (`controle_visuel.md`) :
+  - la fenêtre du péage, images 400 à 507 ;
+  - la première et la dernière vue 360° (images 58 et 95, extraites du MP4), puis toutes les vues 360° sur une planche ;
+  - les deux images du péage du contrôle.
+
+**Ce qui a échoué ou reste imparfait**
+
+- **Premier essai des fondus courts.** Les 3 images de fondu entre photos non alignées dédoublaient presque toutes les images de la fenêtre du péage : à × 13, la plupart des photos n'y tiennent que 2 ou 3 images, et le fondu occupait alors presque toute la suite.
+  Corrigé par le passage sec quand une des deux photos tient 3 images ou moins, puis tout a été régénéré. Le péage avance désormais par petits sauts (une photo toutes les 2 à 3 images). Deux fondus de 3 images voulus (439–441, 445–447) superposent brièvement deux photos.
+- **Premier essai du recadrage des 360°.** Une plage de colonnes surestimait la zone effacée : le toit du véhicule remonte sur un côté, et une plaque traitée entoure le câble. Les cadres étaient trop étroits (jusqu'à × 2.75).
+  Remplacé par une recherche 2D du plus grand cadre sans pixel effacé.
+- **Prix du recadrage des 360°.**
+  - Le câble pend près du centre : les vues regardent à droite (images 58 à 88), puis à gauche (89 à 95) de la route, avec un saut de cadre à l'image 89.
+  - Elles sont plus douces que les photos plates (agrandissement jusqu'à × 2.39 ; panoramas à 16 px par degré).
+- **Ville plus courte qu'en v2** (6.80 s au lieu de 7.72 s) : c'est le prix des 4 s données au péage à durée totale constante.
