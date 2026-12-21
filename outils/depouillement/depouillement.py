@@ -32,6 +32,7 @@ import io
 import json
 import math
 import re
+import subprocess
 import sys
 import zipfile
 from datetime import datetime, timedelta
@@ -79,6 +80,16 @@ COULEURS_TEL = ["#6a4ce2", "#008a17", "#ec4647", "#ee7fac"]
 # =====================================================================
 # Fonctions de base (equivalents de dsp.js)
 # =====================================================================
+def commit_courant() -> str:
+    """Commit courant du dépôt des scripts (git rev-parse --short HEAD), ou « inconnu »."""
+    try:
+        r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=Path(__file__).resolve().parent,
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else "inconnu"
+    except (OSError, subprocess.SubprocessError):
+        return "inconnu"
+
+
 def correction_micro_db(f):
     """correctionMicroDb : interpolation lineaire en log(f), bornee aux extremites."""
     fc = np.clip(np.asarray(f, float), COURBE_MICRO_HZ[0], COURBE_MICRO_HZ[-1])

@@ -287,7 +287,7 @@ def main():
     w("- `vibrations/` : `resultats_vibrations.json`, `iso_par_minute.csv`, `chocs.csv`, `classes_vitesse.csv`, `secondes_plage_commune.csv`, "
       "`trace_vibrations.kml`, `figures/`.")
     w("- `audio_115616/`, `audio_123205/` : `controle.json`, `figures/`.")
-    w("- Scripts : `outils/depouillement/vibrations_gps.py`, `controle_audio_court.py`, `rediger_sans_son.py` (non commités).\n")
+    w(f"- Scripts : `outils/depouillement/vibrations_gps.py`, `controle_audio_court.py`, `rediger_sans_son.py` (commit `{dp.commit_courant()}`).\n")
     w("```\npython outils/depouillement/vibrations_gps.py --accel \"analyse/2026-12-04/brut/Accélération (sans g) 2026-12-04 11-36-59.zip\" "
       "--gps \"analyse/2026-12-04/brut/Localisation (GPS) 2026-12-04 11-29-13.zip\" --sortie analyse/2026-12-04/vibrations --axe-vertical z "
       "--exclure-gps-s 180 --ref-donnees Data/2026-11-26_ambulance --ref-analyse analyse --ref-roles outils/depouillement/roles/2026-11-26.json\n"

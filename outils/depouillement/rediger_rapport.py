@@ -155,11 +155,12 @@ def main():
     # ================================================================== texte
     L = []
     w = L.append
+    commit = dp.commit_courant()
     fig = lambda nom, legende: w(f"\n![{legende}](figures/{nom})\n\n*{legende}*\n")
     w("# Rapport de la première campagne en ambulance")
     w(f"\n**Enregistrement {wav.name}** : ambulance SMUR avec couveuse, sans patient à bord (fiche test 2), le "
       f"{t_wav0.strftime('%d/%m/%Y')}, de {h_(t_wav0)} à {h_(fin_wav_reel)} (horloge du téléphone Huawei, UTC+1). "
-      f"Rapport produit le {datetime.now().strftime('%d/%m/%Y')} par `outils/depouillement/` (branche `correctif/horodatage`).\n")
+      f"Rapport produit le {datetime.now().strftime('%d/%m/%Y')} par `outils/depouillement/` (commit `{commit}`).\n")
     w("> **Lecture.** **[Mesure]** : valeur calculée à partir des fichiers, avec sa méthode. "
       "**[Interprétation]** : hypothèse ou explication, à confirmer. Aucune valeur n'est estimée à la main. "
       "Les voies sont numérotées comme dans le TXT du Teensy (voie 0 à 3 = micro 1 à 4) ; l'analyseur web les affiche "
@@ -250,7 +251,7 @@ def main():
         ("Dépouillement Python validé (synthèse et dsp.js) ; Data/ et analyse/ ignorés par Git", "outils/depouillement/, .gitignore"),
     ]
     for t, fch in faites:
-        w(f"| {t} | Fait, **non commité** (diff à valider) | `{fch}` |")
+        w(f"| {t} | Fait (dépôt au commit `{commit}`) | `{fch}` |")
     a_faire_code = [
         ("Firmware : compter les pertes avant de vider les files (`available()` ≥ 200), suivre `AudioMemoryUsageMax()`, monter `AudioMemory` à 900 blocs (RAM2 libre : 354 Ko)", "facile"),
         ("Firmware : régler et écrire l'heure en UTC (pas d'heure d'été) ; journaliser l'heure de chaque bloc perdu dans le TXT", "facile"),
