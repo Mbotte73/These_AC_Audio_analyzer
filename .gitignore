@@ -6,3 +6,6 @@ package-lock.json
 # Donnees de mesure et resultats de depouillement (plusieurs Go, jamais versionnes)
 Data/
 analyse/
+
+# Cache Python
+__pycache__/
