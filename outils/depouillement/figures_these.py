@@ -907,6 +907,8 @@ def ecrire_lisezmoi(out, R, comp):
 
 
 def main():
+    # La console Windows (ou un fichier redirigé) est en cp1252 : « ≈ », « ≥ »… y feraient échouer print.
+    sys.stdout.reconfigure(encoding="utf-8")
     racine = Path(__file__).resolve().parents[2]
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--d2611", type=Path, default=racine / "Data/2026-11-26_ambulance")
