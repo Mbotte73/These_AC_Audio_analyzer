@@ -1,5 +1,5 @@
-situation,a_v_ms2,duree_s,critere
-arret_avant_depart,0.416,286,"du START du Huawei (11:04:23) au départ (11:09:10), vitesse GPS < 2 km/h"
-route_moins_de_90,0.760,167,"après le départ, v < 90 km/h et |dv/dt| <= 0.8 m/s²"
-autoroute_90_et_plus,0.697,1375,"après le départ, v >= 90 km/h et |dv/dt| <= 0.8 m/s²"
-freinage_ou_acceleration_forte,1.095,54,"après le départ, |dv/dt| > 0.8 m/s² (vitesse GPS lissée sur 3 s)"
+situation,a_v_ms2,duree_s,critere,a_wx_ms2,a_wy_ms2,a_wz_ms2,part_horizontale_de_av2_pct,a_wx_sans_moins_2Hz_ms2,a_wy_sans_moins_2Hz_ms2,a_wz_sans_moins_2Hz_ms2,part_sous_2Hz_horizontal_pct,part_sous_2Hz_vertical_pct
+arret_avant_depart,0.416,286,"du START du Huawei (11:04:23) au départ (11:09:10), vitesse GPS < 2 km/h",0.149,0.101,0.375,18.7,0.090,0.055,0.372,65.8,1.4
+route_moins_de_90,0.760,167,"après le départ, v < 90 km/h et |dv/dt| <= 0.8 m/s²",0.187,0.149,0.721,9.9,0.121,0.089,0.710,60.6,3.2
+autoroute_90_et_plus,0.697,1375,"après le départ, v >= 90 km/h et |dv/dt| <= 0.8 m/s²",0.166,0.092,0.671,7.4,0.110,0.081,0.660,47.9,3.1
+freinage_ou_acceleration_forte,1.095,54,"après le départ, |dv/dt| > 0.8 m/s² (vitesse GPS lissée sur 3 s)",0.222,0.225,1.049,8.3,0.181,0.142,1.039,47.4,1.8

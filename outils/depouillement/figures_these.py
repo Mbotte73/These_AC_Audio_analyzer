@@ -57,6 +57,7 @@ SEUIL_DVDT = 0.8              # m/s², « freinage ou accélération forte » (d
 LISSAGE_V_S = 3               # vitesse GPS lissée sur 3 points (1 Hz) avant dérivation (chaîne : freinage)
 OCTAVES = [31.5, 63, 125, 250, 500, 1000, 2000, 4000, 8000]
 VALIDE_MIN = 30               # secondes valides minimales par minute (convention de la chaîne)
+F_COUPURE_LENTE = 2.0         # Hz : part « lente » de a_w (même seuil que qualite.iso_periode_commune)
 
 # Valeurs du document du 20/12 (« Mesures en ambulance : matériel et premiers résultats », docx)
 DOC = {
@@ -416,6 +417,34 @@ def fig_4(c, out):
                 min_6_25=min(sel), max_6_25=max(sel))
 
 
+def axes_2611(c, out):
+    """a_w par axe des deux téléphones du 26/11 sur la plage commune (téléphones et WAV), par la fonction de la
+    chaîne (qualite.iso_periode_commune, mêmes valeurs que le rapport du 26/11), décalages audio / téléphone
+    recalculés comme dans depouillement.main."""
+    tels = []
+    for t in c["tels"]:
+        role = c["roles"]["telephones"].get(t["modele"], {}).get("role", "?")
+        tels.append(dict(t, position=role))
+    decs = {}
+    for t in tels:
+        decs[t["nom_court"]], _ = sync_audio_tel(c["au"]["dixBF"], t)
+    t0c = max(t["ac"]["t"][0] + decs[t["nom_court"]] for t in tels)
+    t1c = min(min(t["ac"]["t"][-1] + decs[t["nom_court"]] for t in tels), c["au"]["nsec"])
+    iso = qualite.iso_periode_commune(tels, decs, t0c, t1c)
+    lignes = []
+    for i in iso:
+        aw, aw2 = i["aw"], i["aw_sans_moins_2hz"]
+        lignes.append((i["modele"], i["position"], *aw, i["av"], 100 * (aw[0] ** 2 + aw[1] ** 2) / i["av"] ** 2, *aw2,
+                       100 * (1 - (aw2[0] ** 2 + aw2[1] ** 2) / (aw[0] ** 2 + aw[1] ** 2)), 100 * (1 - aw2[2] ** 2 / aw[2] ** 2),
+                       i["duree_valide_s"], t0c, t1c))
+    ecrire_csv(out / "axes_aw_telephones_plage_commune_2611.csv",
+               ["telephone", "position", "a_wx_ms2", "a_wy_ms2", "a_wz_ms2", "a_v_ms2", "part_horizontale_de_av2_pct",
+                "a_wx_sans_moins_2Hz_ms2", "a_wy_sans_moins_2Hz_ms2", "a_wz_sans_moins_2Hz_ms2",
+                "part_sous_2Hz_horizontal_pct", "part_sous_2Hz_vertical_pct", "duree_valide_s", "debut_wav_s", "fin_wav_s"],
+               lignes, [0, 0, 3, 3, 3, 3, 1, 3, 3, 3, 1, 1, 0, 1, 1])
+    return dict(lignes=lignes, decs=decs, t0c=t0c, t1c=t1c)
+
+
 # =====================================================================
 # Campagne du 04/12
 # =====================================================================
@@ -449,6 +478,10 @@ def calc_0412(donnees: Path, cache: Path, recalculer: bool):
     ac = dp.preparer_accel(ph)
     res = dp.analyser_accel(ac, 2)
     tc, ms = vg.par_seconde(res["pond"], res["fs"], res["tg"])
+    # même pondération, contenu sous 2 Hz retiré (part lente : décélération du véhicule, retrait de g par le téléphone)
+    pond_hf = np.stack([ponderer_iso_fmin(res["x"][:, k], res["fs"], dp.PAT_WK if k == 2 else dp.PAT_WD, F_COUPURE_LENTE)
+                        for k in range(3)], 1)
+    _, ms_hf = vg.par_seconde(pond_hf, res["fs"], res["tg"])
     t_acc = ac["t0_abs"] + tc                                    # centres des secondes, horloge Huawei (epoch)
     # recalage WAV 120307 / Huawei, segment par segment (recalage_trajet.main)
     ea, et = rt.env_audio(au["dixBF"]), rt.env_tel(ac)
@@ -498,7 +531,7 @@ def calc_0412(donnees: Path, cache: Path, recalculer: bool):
     vl = np.convolve(vb, np.ones(LISSAGE_V_S) / LISSAGE_V_S, mode="same")
     dvdt = np.gradient(vl, tb)
     dvdt[:1] = dvdt[-1:] = 0
-    return dict(ac=ac, res=res, t_acc=t_acc, ms=ms, t_son=t_son, e_son=e_son, segs=segs, coup=coup, g=g, rc=rc,
+    return dict(ac=ac, res=res, t_acc=t_acc, ms=ms, ms_hf=ms_hf, t_son=t_son, e_son=e_son, segs=segs, coup=coup, g=g, rc=rc,
                 t_gps=t_gps, v_kmh=v_kmh, brut=brut, tb=tb, vb_kmh=vb * 3.6, dvdt=dvdt, t_depart=t_depart,
                 t_arret0=float(t_gps[i0]), psd_arret=psd_arret, prefs=au["prefs"], trou_txt=trou_txt)
 
@@ -506,6 +539,27 @@ def calc_0412(donnees: Path, cache: Path, recalculer: bool):
 def av_de(ms_sel):
     ms_sel = ms_sel[np.isfinite(ms_sel[:, 0])]
     return (float(np.sqrt(np.sum(np.mean(ms_sel, 0)))), len(ms_sel)) if len(ms_sel) else (float("nan"), 0)
+
+
+def aw_axes_de(ms_sel):
+    """a_w,x, a_w,y, a_w,z (m/s²) : racine de la moyenne de a_w² par axe sur les secondes valides (même calcul que av_de)."""
+    ms_sel = ms_sel[np.isfinite(ms_sel[:, 0])]
+    return np.sqrt(np.mean(ms_sel, 0)) if len(ms_sel) else np.full(3, np.nan)
+
+
+def ponderer_iso_fmin(x, fs, p, fmin):
+    """dp.ponderer_iso (même FFT par morceau continu) avec mise à zéro sous fmin : sépare la part de a_w
+    due au contenu lent (dont la décélération du véhicule) de celle des vibrations au-dessus de fmin.
+    Même méthode que qualite.iso_periode_commune (aw_sans_moins_2hz)."""
+    out = np.full_like(x, np.nan)
+    for a, b in dp.segments_valides(x):
+        seg = x[a:b] - np.mean(x[a:b])
+        m = dp.pow2_au(len(seg) + math.ceil(20 * fs))
+        X = np.fft.rfft(seg, m)
+        fr = np.fft.rfftfreq(m, 1 / fs)
+        X *= dp.reponse_iso(np.maximum(fr, 1e-9), p) * (fr >= fmin)
+        out[a:b] = np.fft.irfft(X, m)[: b - a]
+    return out
 
 
 def fig_2(c, out):
@@ -527,8 +581,19 @@ def fig_2(c, out):
                          ("autoroute_90_et_plus", auto, f"après le départ, v >= {V_AUTOROUTE_KMH:g} km/h et |dv/dt| <= {SEUIL_DVDT:g} m/s²"),
                          ("freinage_ou_acceleration_forte", forte, f"après le départ, |dv/dt| > {SEUIL_DVDT:g} m/s² (vitesse GPS lissée sur 3 s)")):
         a, n = av_de(ms[m])
-        lignes.append((nom, a, n, crit))
-    ecrire_csv(out / "fig2_av_par_situation_0412.csv", ["situation", "a_v_ms2", "duree_s", "critere"], lignes, [0, 3, 0, 0])
+        aw = aw_axes_de(ms[m])
+        ok = np.isfinite(ms[:, 0]) & np.isfinite(c["ms_hf"][:, 0])
+        aw_hf = aw_axes_de(c["ms_hf"][m & ok])
+        aw_m = aw_axes_de(ms[m & ok])                             # mêmes secondes que aw_hf
+        part_h = float(100 * (aw[0] ** 2 + aw[1] ** 2) / a ** 2)
+        part_lente_h = float(100 * (1 - (aw_hf[0] ** 2 + aw_hf[1] ** 2) / (aw_m[0] ** 2 + aw_m[1] ** 2)))
+        part_lente_z = float(100 * (1 - aw_hf[2] ** 2 / aw_m[2] ** 2))
+        lignes.append((nom, a, n, crit, *aw, part_h, *aw_hf, part_lente_h, part_lente_z))
+    ecrire_csv(out / "fig2_av_par_situation_0412.csv",
+               ["situation", "a_v_ms2", "duree_s", "critere", "a_wx_ms2", "a_wy_ms2", "a_wz_ms2", "part_horizontale_de_av2_pct",
+                "a_wx_sans_moins_2Hz_ms2", "a_wy_sans_moins_2Hz_ms2", "a_wz_sans_moins_2Hz_ms2",
+                "part_sous_2Hz_horizontal_pct", "part_sous_2Hz_vertical_pct"],
+               lignes, [0, 3, 0, 0, 3, 3, 3, 1, 3, 3, 3, 1, 1])
     fig, ax = figure(f"Les freinages et accélérations fortes secouent le plus : a_v = {lignes[3][1]:.2f} m/s², contre {lignes[2][1]:.2f} sur autoroute "
                      f"et {lignes[0][1]:.2f} à l'arrêt (04/12)")
     x = np.arange(4)
@@ -557,7 +622,12 @@ def fig_2(c, out):
             a1, n1 = av_de(ms[fo])
             a2, n2 = av_de(ms[ok & ~fo & (vb[jj] * 3.6 >= V_AUTOROUTE_KMH)])
             variantes.append((nom_pts, lis, a1, n1, a2, n2))
-    return dict(lignes=lignes, variantes=variantes,
+    # d'où vient la hausse de a_v² entre l'autoroute et « freinage ou accélération forte » : part de chaque axe
+    au_, fo_ = lignes[2], lignes[3]
+    d_av2 = fo_[1] ** 2 - au_[1] ** 2
+    hausse = dict(d_av2=d_av2, axes=[float(100 * (fo_[4 + k] ** 2 - au_[4 + k] ** 2) / d_av2) for k in range(3)],
+                  axes_hf=[float(100 * (fo_[8 + k] ** 2 - au_[8 + k] ** 2) / d_av2) for k in range(3)])
+    return dict(lignes=lignes, variantes=variantes, hausse=hausse,
                 non_classees=int(((t_acc > c["t_depart"]) & ~proche & np.isfinite(ms[:, 0])).sum()))
 
 
@@ -629,7 +699,7 @@ def fig_6(c, out):
     r = lambda x, y: float(np.corrcoef(x, y)[0, 1])  # noqa: E731
     pente = float(np.polyfit(V, L, 1)[0] * 10)
     rr = dict(r_LAeq_vitesse=r(L, V), pente_dBA_par_10kmh=pente, r_av_vitesse=r(A, V), r_av_vitesse_sans_freinage=r(A[~F], V[~F]),
-              r_av_LAeq=r(A, L), n_minutes=len(lignes), debut=heure(deb), fin=heure(fin), t_freinage=heure(t_fr),
+              r_av_LAeq=r(A, L), n_minutes=len(lignes), debut=heure(deb), fin=heure(fin), t_freinage=heure(t_fr), t_freinage_epoch=t_fr,
               v_avant=float(np.max(v_gk[max(0, i_fr - 15):i_fr + 1])), v_apres=float(np.min(v_gk[i_fr:i_fr + 15])),
               decel_max=float(-dv[i_fr]))
     with open(out / "fig6_coefficients_r_0412.csv", "w", newline="", encoding="utf-8") as f:
@@ -653,6 +723,24 @@ def fig_6(c, out):
     fig.savefig(out / "fig6_par_minute_0412.png")
     plt.close(fig)
     return rr
+
+
+def pic_freinage_axes(c, F2, F6, demi_s=5.0):
+    """a_w par axe sur les secondes à ±demi_s de la plus forte décélération (figure 6), comparé à l'autoroute ;
+    gain de Wd et Wk aux basses fréquences (une décélération de quelques secondes est sous 0,5 Hz)."""
+    t_fr = F6["t_freinage_epoch"]
+    m = np.abs(c["t_acc"] - t_fr) <= demi_s
+    a, n = av_de(c["ms"][m])
+    aw = aw_axes_de(c["ms"][m])
+    aw_hf = aw_axes_de(c["ms_hf"][m])
+    au_ = F2["lignes"][2]
+    d_av2 = a ** 2 - au_[1] ** 2
+    gains = {f: (float(20 * np.log10(abs(dp.reponse_iso(np.array([f]), dp.PAT_WD)[0]))),
+                 float(20 * np.log10(abs(dp.reponse_iso(np.array([f]), dp.PAT_WK)[0])))) for f in (0.1, 0.2, 0.5, 1.0, 2.0, 8.0)}
+    return dict(t=heure(t_fr), demi_s=demi_s, av=a, n=n, aw=aw.tolist(), aw_hf=aw_hf.tolist(),
+                part_h=float(100 * (aw[0] ** 2 + aw[1] ** 2) / a ** 2),
+                hausse_axes=[float(100 * (aw[k] ** 2 - au_[4 + k] ** 2) / d_av2) for k in range(3)],
+                part_lente_h=float(100 * (1 - (aw_hf[0] ** 2 + aw_hf[1] ** 2) / (aw[0] ** 2 + aw[1] ** 2))), gains=gains)
 
 
 def verif_ralenti(c, c26, out):
@@ -868,6 +956,56 @@ def ecrire_lisezmoi(out, R, comp):
       f"par 10 km/h) ; r(a_v, vitesse) = {F6['r_av_vitesse']:.2f}, {F6['r_av_vitesse_sans_freinage']:.2f} sans la minute du freinage ; "
       f"r(a_v, LAeq) = {F6['r_av_LAeq']:.2f}. Ces r sont descriptifs : des minutes successives ne sont pas indépendantes.\n")
 
+    AX, PF = R["AX"], R["PF"]
+    w("## Vibrations par axe : d'où vient le pic au freinage ?\n")
+    w("a_w,k = racine de la moyenne de a_w² de l'axe k sur la période (Wd pour x et y, Wk pour z, k = 1) ; a_v = √(a_w,x² + a_w,y² + a_w,z²). "
+      "Comme a_v est une somme quadratique, la **part horizontale** est donnée en part de a_v² : (a_w,x² + a_w,y²) / a_v². "
+      f"« Sans < {F_COUPURE_LENTE:g} Hz » : même pondération, contenu sous {F_COUPURE_LENTE:g} Hz mis à zéro par FFT (méthode de "
+      "`qualite.iso_periode_commune`) ; la part « sous 2 Hz » est la fraction de a_w² qu'il retire. Le contenu lent contient la décélération du "
+      "véhicule, mais aussi ce que le téléphone laisse en retirant la gravité. Sur les deux campagnes, l'axe z est supposé vertical (téléphones à plat) ; "
+      "l'orientation de x et y par rapport au véhicule n'est pas renseignée le 04/12 : on ne sépare donc pas longitudinal et latéral, seulement "
+      "horizontal (x + y) et vertical (z). CSV : colonnes ajoutées à droite de `fig2_av_par_situation_0412.csv` ; "
+      "`axes_aw_telephones_plage_commune_2611.csv`.\n")
+    w("**04/12, Huawei, par situation (définitions de la figure 2)** :\n")
+    w("| situation | a_w,x | a_w,y | a_w,z | a_v (m/s²) | part horizontale de a_v² | part sous 2 Hz, horizontal / vertical | durée (s) |\n|---|---|---|---|---|---|---|---|")
+    for l in F2["lignes"]:
+        w(f"| {l[0]} | {l[4]:.3f} | {l[5]:.3f} | {l[6]:.3f} | {l[1]:.3f} | {l[7]:.1f} % | {l[11]:.0f} % / {l[12]:.0f} % | {l[2]} |")
+    w(f"| ±{PF['demi_s']:g} s autour du plus fort freinage ({PF['t']}) | {PF['aw'][0]:.3f} | {PF['aw'][1]:.3f} | {PF['aw'][2]:.3f} | {PF['av']:.3f} | "
+      f"{PF['part_h']:.1f} % | {PF['part_lente_h']:.0f} % / — | {PF['n']} |")
+    w("")
+    h = F2["hausse"]
+    w(f"- **[Mesure]** Entre l'autoroute et « freinage ou accélération forte », a_v² augmente de {h['d_av2']:.3f} (m/s²)² : l'axe z en porte "
+      f"**{h['axes'][2]:.0f} %**, x {h['axes'][0]:.0f} % et y {h['axes'][1]:.0f} %. Autour du plus fort freinage (±{PF['demi_s']:g} s), l'axe z porte "
+      f"**{PF['hausse_axes'][2]:.0f} %** de la hausse par rapport à l'autoroute. La part horizontale de a_v² reste entre "
+      f"{min(l[7] for l in F2['lignes'][1:]):.0f} et {max(l[7] for l in F2['lignes'][1:]):.0f} % en roulage (route, autoroute, forte), "
+      f"{PF['part_h']:.0f} % au pic de freinage ; elle est de {F2['lignes'][0][7]:.0f} % à l'arrêt.")
+    w(f"- **[Mesure]** Gain de la pondération Wd (axes horizontaux) : "
+      + ", ".join(f"{g_[0]:+.0f} dB à {float(f):g} Hz" for f, g_ in PF["gains"].items())
+      + f" ; Wk (vertical) : " + ", ".join(f"{g_[1]:+.0f} dB à {float(f):g} Hz" for f, g_ in PF["gains"].items()) + ".")
+    vert = h["axes"][2] > 50 and PF["hausse_axes"][2] > 50
+    w("- **[Interprétation]** " + (
+        "Le pic au freinage vient **surtout de l'axe vertical**, pas de la décélération du véhicule vue par Wd. La décélération elle-même dure "
+        "quelques secondes, donc se situe sous 0,5 Hz, où Wd l'atténue de "
+        f"{-PF['gains'][0.5][0]:.0f} à {-PF['gains'][0.1][0]:.0f} dB (de 0,5 à 0,1 Hz) ; de fait, la part horizontale n'augmente presque pas pendant "
+        "les freinages. Ce qui monte est la vibration verticale au-dessus de 2 Hz (la part sous 2 Hz de z reste de quelques %) : "
+        "plongée de la caisse, état de la chaussée aux endroits où l'on freine (bretelles, ralentisseurs, giratoires), ou les deux ; ces données "
+        "ne permettent pas de les départager."
+        if vert else
+        "Le pic au freinage ne vient pas majoritairement de l'axe vertical : voir les parts ci-dessus.")
+      + f" La classe « forte » ne repose que sur {F2['lignes'][3][2]} s, et la fenêtre du pic sur {PF['n']} s.\n")
+    w("**26/11, par téléphone, plage commune des téléphones et du WAV** (`qualite.iso_periode_commune`, mêmes valeurs que le rapport du 26/11) : "
+      f"secondes {AX['t0c']:.1f} à {AX['t1c']:.0f} du WAV 103711, décalages t_WAV = t_tél + "
+      + ", ".join(f"{d:.1f} s ({k})" for k, d in AX["decs"].items()) + ".\n")
+    w("| téléphone | position | a_w,x | a_w,y | a_w,z | a_v (m/s²) | part horizontale de a_v² | part sous 2 Hz, horizontal / vertical | durée valide (s) |\n|---|---|---|---|---|---|---|---|---|")
+    for l in AX["lignes"]:
+        w(f"| {l[0]} | {l[1]} | {l[2]:.3f} | {l[3]:.3f} | {l[4]:.3f} | {l[5]:.3f} | {l[6]:.1f} % | {l[10]:.0f} % / {l[11]:.0f} % | {l[12]:.0f} |")
+    w("")
+    w("- **[Mesure]** Sur le matelas à gel (Huawei), les axes horizontaux portent une part de a_v² nettement plus grande que dans la couveuse sans "
+      "matelas (Redmi), et plus de la moitié de leur a_w² est sous 2 Hz. **[Interprétation]** Balancement lent du téléphone sur le gel, ou "
+      "différence de capteurs : les deux téléphones ne sont pas étalonnés entre eux.\n"
+      if (hw := next((l for l in AX["lignes"] if "EML" in l[0]), None)) and (rd := next((l for l in AX["lignes"] if "EML" not in l[0]), None))
+      and hw[6] > 2 * rd[6] and hw[10] > 50 else "")
+
     w("## Vérification : le moteur tournait-il avant le départ du 04/12 ?\n")
     w(f"- **Son** (WAV 120307, {VR['n_wav_s']} premières secondes, jusqu'au départ) : LAeq des 4 voies = {VR['la_arret']:.1f} dB(A) en moyenne "
       f"énergétique, **médiane des LAeq 1 s = {VR['la_arret_mediane']:.1f} dB(A)** (la moyenne est tirée par l'activité des deux premières minutes). "
@@ -982,12 +1120,14 @@ def main():
     R["3"] = fig_3(c26, out)
     print("26/11 : synchronisation des téléphones et écart par tiers d'octave ...")
     R["4"] = fig_4(c26, out)
+    R["AX"] = axes_2611(c26, out)
     c04 = calc_0412(a.d0412, cache, a.recalculer)
     R["c04"] = c04
     R["2"] = fig_2(c04, out)
     R["5"] = fig_5(c04, out)
     R["6"] = fig_6(c04, out)
     R["VR"] = verif_ralenti(c04, c26, out)
+    R["PF"] = pic_freinage_axes(c04, R["2"], R["6"])
     # comparaison au document du 20/12
     oct_ = {r[0]: r[3] for r in R["3"]["octaves"]}
     hauts = [oct_[f] for f in (500, 1000, 2000, 4000, 8000)]

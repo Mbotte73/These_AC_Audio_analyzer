@@ -1,6 +1,6 @@
 # Données des figures de thèse (`analyse/figures_these/`)
 
-Produit le 21/12/2026 13:34 par `outils/depouillement/figures_these.py` (une commande, depuis la racine du dépôt) :
+Produit le 21/12/2026 13:38 par `outils/depouillement/figures_these.py` (une commande, depuis la racine du dépôt) :
 
 ```
 analyse/.venv/Scripts/python.exe outils/depouillement/figures_these.py
@@ -64,6 +64,33 @@ Retenu dans le CSV : points bruts sans sauts, lissage sur 3 points : ils couvren
 
 **6. Par minute, 04/12** : 23 minutes ; r(LAeq, vitesse) = 0.78 (pente 0.69 dB(A) par 10 km/h) ; r(a_v, vitesse) = -0.35, -0.04 sans la minute du freinage ; r(a_v, LAeq) = -0.00. Ces r sont descriptifs : des minutes successives ne sont pas indépendantes.
 
+## Vibrations par axe : d'où vient le pic au freinage ?
+
+a_w,k = racine de la moyenne de a_w² de l'axe k sur la période (Wd pour x et y, Wk pour z, k = 1) ; a_v = √(a_w,x² + a_w,y² + a_w,z²). Comme a_v est une somme quadratique, la **part horizontale** est donnée en part de a_v² : (a_w,x² + a_w,y²) / a_v². « Sans < 2 Hz » : même pondération, contenu sous 2 Hz mis à zéro par FFT (méthode de `qualite.iso_periode_commune`) ; la part « sous 2 Hz » est la fraction de a_w² qu'il retire. Le contenu lent contient la décélération du véhicule, mais aussi ce que le téléphone laisse en retirant la gravité. Sur les deux campagnes, l'axe z est supposé vertical (téléphones à plat) ; l'orientation de x et y par rapport au véhicule n'est pas renseignée le 04/12 : on ne sépare donc pas longitudinal et latéral, seulement horizontal (x + y) et vertical (z). CSV : colonnes ajoutées à droite de `fig2_av_par_situation_0412.csv` ; `axes_aw_telephones_plage_commune_2611.csv`.
+
+**04/12, Huawei, par situation (définitions de la figure 2)** :
+
+| situation | a_w,x | a_w,y | a_w,z | a_v (m/s²) | part horizontale de a_v² | part sous 2 Hz, horizontal / vertical | durée (s) |
+|---|---|---|---|---|---|---|---|
+| arret_avant_depart | 0.149 | 0.101 | 0.375 | 0.416 | 18.7 % | 66 % / 1 % | 286 |
+| route_moins_de_90 | 0.187 | 0.149 | 0.721 | 0.760 | 9.9 % | 61 % / 3 % | 167 |
+| autoroute_90_et_plus | 0.166 | 0.092 | 0.671 | 0.697 | 7.4 % | 48 % / 3 % | 1375 |
+| freinage_ou_acceleration_forte | 0.222 | 0.225 | 1.049 | 1.095 | 8.3 % | 47 % / 2 % | 54 |
+| ±5 s autour du plus fort freinage (11:22:11) | 0.265 | 0.226 | 1.288 | 1.335 | 6.8 % | 36 % / — | 10 |
+
+- **[Mesure]** Entre l'autoroute et « freinage ou accélération forte », a_v² augmente de 0.714 (m/s²)² : l'axe z en porte **91 %**, x 3 % et y 6 %. Autour du plus fort freinage (±5 s), l'axe z porte **93 %** de la hausse par rapport à l'autoroute. La part horizontale de a_v² reste entre 7 et 10 % en roulage (route, autoroute, forte), 7 % au pic de freinage ; elle est de 19 % à l'arrêt.
+- **[Mesure]** Gain de la pondération Wd (axes horizontaux) : -24 dB à 0.1 Hz, -12 dB à 0.2 Hz, -1 dB à 0.5 Hz, +0 dB à 1 Hz, -1 dB à 2 Hz, -12 dB à 8 Hz ; Wk (vertical) : -30 dB à 0.1 Hz, -18 dB à 0.2 Hz, -8 dB à 0.5 Hz, -6 dB à 1 Hz, -5 dB à 2 Hz, +0 dB à 8 Hz.
+- **[Interprétation]** Le pic au freinage vient **surtout de l'axe vertical**, pas de la décélération du véhicule vue par Wd. La décélération elle-même dure quelques secondes, donc se situe sous 0,5 Hz, où Wd l'atténue de 1 à 24 dB (de 0,5 à 0,1 Hz) ; de fait, la part horizontale n'augmente presque pas pendant les freinages. Ce qui monte est la vibration verticale au-dessus de 2 Hz (la part sous 2 Hz de z reste de quelques %) : plongée de la caisse, état de la chaussée aux endroits où l'on freine (bretelles, ralentisseurs, giratoires), ou les deux ; ces données ne permettent pas de les départager. La classe « forte » ne repose que sur 54 s, et la fenêtre du pic sur 10 s.
+
+**26/11, par téléphone, plage commune des téléphones et du WAV** (`qualite.iso_periode_commune`, mêmes valeurs que le rapport du 26/11) : secondes 267.2 à 1459 du WAV 103711, décalages t_WAV = t_tél + 160.0 s (Redmi 22011119UY), 267.2 s (HUAWEI EML-L29).
+
+| téléphone | position | a_w,x | a_w,y | a_w,z | a_v (m/s²) | part horizontale de a_v² | part sous 2 Hz, horizontal / vertical | durée valide (s) |
+|---|---|---|---|---|---|---|---|---|
+| Redmi 22011119UY | rouge : dans la couveuse, hors matelas, à hauteur de la tête | 0.034 | 0.027 | 0.405 | 0.408 | 1.2 % | 10 % / 0 % | 1172 |
+| HUAWEI EML-L29 | rose : dans la couveuse, sur le matelas à gel, à hauteur de la tête | 0.245 | 0.168 | 0.766 | 0.822 | 13.1 % | 55 % / 5 % | 1171 |
+
+- **[Mesure]** Sur le matelas à gel (Huawei), les axes horizontaux portent une part de a_v² nettement plus grande que dans la couveuse sans matelas (Redmi), et plus de la moitié de leur a_w² est sous 2 Hz. **[Interprétation]** Balancement lent du téléphone sur le gel, ou différence de capteurs : les deux téléphones ne sont pas étalonnés entre eux.
+
 ## Vérification : le moteur tournait-il avant le départ du 04/12 ?
 
 - **Son** (WAV 120307, 286 premières secondes, jusqu'au départ) : LAeq des 4 voies = 63.3 dB(A) en moyenne énergétique, **médiane des LAeq 1 s = 48.6 dB(A)** (la moyenne est tirée par l'activité des deux premières minutes). Critère de la chaîne (raie de 18 à 40 Hz émergeant de plus de 20 dB de la médiane de la bande, seconde par seconde) : voie 0 : 65 % des secondes (émergence médiane 27.2 dB, pic médian 25.6 Hz); voie 1 : 61 % des secondes (émergence médiane 23.9 dB, pic médian 25.6 Hz); voie 2 : 63 % des secondes (émergence médiane 23.8 dB, pic médian 25.6 Hz); voie 3 : 63 % des secondes (émergence médiane 26.5 dB, pic médian 25.6 Hz). Référence moteur au ralenti, 26/11 (voie 2, avant le roulage) : 99 % des secondes, raie à 25.57 Hz.
@@ -110,6 +137,7 @@ Fichier complet : `comparaison_document_20-12.csv`. Écart relatif = (recalculé
 
 ## Fichiers
 
+- `axes_aw_telephones_plage_commune_2611.csv`
 - `comparaison_document_20-12.csv`
 - `fig2_av_par_situation_0412.csv`
 - `fig3_attenuation_octave_2611.csv`

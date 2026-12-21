@@ -1,0 +1,3 @@
+telephone,position,a_wx_ms2,a_wy_ms2,a_wz_ms2,a_v_ms2,part_horizontale_de_av2_pct,a_wx_sans_moins_2Hz_ms2,a_wy_sans_moins_2Hz_ms2,a_wz_sans_moins_2Hz_ms2,part_sous_2Hz_horizontal_pct,part_sous_2Hz_vertical_pct,duree_valide_s,debut_wav_s,fin_wav_s
+Redmi 22011119UY,"rouge : dans la couveuse, hors matelas, à hauteur de la tête",0.034,0.027,0.405,0.408,1.2,0.033,0.026,0.405,9.6,0.2,1172,267.2,1459
+HUAWEI EML-L29,"rose : dans la couveuse, sur le matelas à gel, à hauteur de la tête",0.245,0.168,0.766,0.822,13.1,0.171,0.103,0.746,54.8,5.3,1171,267.2,1459
