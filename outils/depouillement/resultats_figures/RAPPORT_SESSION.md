@@ -388,3 +388,57 @@ Demande en trois points : ralenti au péage, fin des fondus dédoublés, vues 36
   - Le câble pend près du centre : les vues regardent à droite (images 58 à 88), puis à gauche (89 à 95) de la route, avec un saut de cadre à l'image 89.
   - Elles sont plus douces que les photos plates (agrandissement jusqu'à × 2.39 ; panoramas à 16 px par degré).
 - **Ville plus courte qu'en v2** (6.80 s au lieu de 7.72 s) : c'est le prix des 4 s données au péage à durée totale constante.
+
+### Retouche : version 4 (21/12, nuit)
+
+**Demande.** Retour de Marlon sur la v3 : le péage est bon, mais le début est moins bon que la v2. On revient à la v2 pour tout ce qui n'est pas le péage.
+
+Commit sur `outils/depouillement`, poussé. Versions 1 à 3 conservées, non modifiées.
+
+**Ce qui a été fait**
+
+1. **Départ et ville identiques à la v2.**
+   - La loi de la v2 (c = 0.05522) est recalculée avec le même code et reprise telle quelle jusqu'à 11:16:17.2 : fin de la ville (image 229) plus 100 images.
+   - Les photos de la v2 sont imposées sur ces 330 images (991 sous-vues).
+   - Les fondus longs et les vues 360° cadrées vers l'avant, avec la tache acceptée, sont ceux de la v2.
+   - La marge de 100 images couvre l'harmonisation des couleurs (±75 images), la stabilisation (±7) et l'encodeur.
+2. **Péage de la v3**, seulement dans la fenêtre (11:21:52.3 → 11:22:44.3, 52.0 s, **4.00 s** à × 13.0) et ses transitions de 20 s (images 411 à 545). Ailleurs, fondus longs de la v2.
+3. **Temps du péage pris sur l'autoroute.** Après la zone identique, c passe en 20 s de 0.05522 à **0.07264**, soit **× 107.7 à 130 km/h** (v3 : × 93.6 ; v2 : × 81.8).
+
+   | Tronçon | v4 | v3 | v2 |
+   | --- | --- | --- | --- |
+   | Arrêt | 1.50 s | 1.50 s | 1.50 s |
+   | Ville | **7.72 s** | 6.80 s | 7.72 s |
+   | Autoroute (épisode de freinage exclu) | **14.09 s** | 15.01 s | 16.68 s |
+   | Épisode de freinage (dont fenêtre du péage) | 4.69 s (4.00 s) | 4.70 s (4.00 s) | 2.10 s (1.96 s) |
+
+4. **Commande unique** de bout en bout : 10 min 19 s.
+   - **MP4** : `analyse/2026-12-04/video_finale/hyperlapse_route_4-12_30s_v4.mp4`, 32 132 108 octets, 30 s.
+   - **Relance** (`--sans-figures`, 5 min 11 s) : même MP4, mêmes `incrustations_v4.csv`, `plan_v4.csv`, `loi_temps_v4.csv` et `sources_images_v4.csv`, octet pour octet.
+   - **Copie** : `C:\Users\marlo\Desktop\hyperlapse_route_4-12_30s_v4.mp4`, même SHA-256. v1, v2 et v3 sur le Bureau sont inchangées (hashes vérifiés).
+
+**Contrôle** (`controle_video.md`)
+
+- **6 images** (ville n° 92, 11:11:30 n° 186, autoroute n° 563, entrée du ralenti n° 428, creux de vitesse n° 472, fin n° 699) :
+  - affiché = recalculé : heure, facteur, vitesse, bruit et vibrations ;
+  - dans la tolérance par rapport à la fenêtre centrée.
+- **Figure 5** : écarts maximaux de 0.049 km/h, 0.050 dB et 0.0005 m/s² aux 195 centres de pas.
+- **Pic de vibrations et creux de vitesse** : 4 images d'écart, même pas de la figure 5. Fenêtre du péage : 100 images, toutes à × 13.000.
+- **Identité avec la v2** : images 0 à 229 (toute la ville) identiques pixel par pixel dans les MP4 décodés, journaux d'incrustation identiques ligne par ligne. Premières différences : image décodée 249, ligne d'incrustation 330. Planches v2 / v4 des images 0 à 200 dans `controle_v4/`.
+- **Photos tenues plus de 6 images et passages secs** :
+
+  | Version | Photos tenues plus de 6 images | Passages secs hors péage | Passages secs dans la zone du péage |
+  | --- | --- | --- | --- |
+  | v2 | 0–37 (arrêt) | 0 | 0 |
+  | v3 | 0–37 (arrêt) ; 43–57 | 35 | 47 |
+  | v4 | 0–37 (arrêt) | **0** | 48 (38 dans la fenêtre, 5 dans chaque transition) |
+
+  **L'image bloquée du tout début existait déjà en v2** : c'est l'arrêt avant départ, 38 images (1.52 s). Elle est voulue et inévitable, puisque le véhicule ne bouge pas.
+
+**Ce qui reste imparfait ou à décider**
+
+- **Les 10 passages secs des transitions du péage** (images 420 à 427 et 530 à 536) sont hors de la fenêtre au sens strict.
+  - Je les ai gardés, car la consigne était d'appliquer la règle de la v3 « dans cette fenêtre et ses transitions ».
+  - Pour les supprimer, il suffit de limiter cette règle à la fenêtre elle-même.
+- **L'autoroute défile plus vite** (× 107.7 à 130 km/h) : c'est le prix des 4 s du péage, à ville et durée totale constantes.
+- **Écart avec la v3** : le recadrage des 360° de la v3 reste dans le code, désactivé (`RECADRER_360 = False`).

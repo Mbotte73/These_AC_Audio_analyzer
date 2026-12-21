@@ -48,6 +48,7 @@ Usage : python hyperlapse_30s.py [--etapes plan,images,brutes,rendu,credits] [--
 (la commande complète, figures comprises, est regenerer_video.py)
 """
 import argparse
+from datetime import datetime
 import csv
 import json
 import math
@@ -71,9 +72,9 @@ import hyperlapse_plates as hp  # noqa: E402
 import couverture_panoramax as cp  # noqa: E402
 
 ICI = chemins.FINALE               # dossier de travail et caches (hors dépôt)
-hl.PLAN = "plan_v3.csv"
-NOM = "v3"                         # suffixe des sorties de cette version (versions 1 « final » et 2 « v2 » non modifiées)
-MP4 = "hyperlapse_route_4-12_30s_v3.mp4"
+hl.PLAN = "plan_v4.csv"
+NOM = "v4"                         # suffixe des sorties de cette version (versions 1 « final », 2 et 3 non modifiées)
+MP4 = "hyperlapse_route_4-12_30s_v4.mp4"
 vr, vg = hl.vr, hl.vg
 W, H, FPS, NSOUS = hl.W, hl.H, hl.FPS, hl.NSOUS
 N_ROUTE, N_CARTON = 700, 50                     # 28 s de route + 2 s de carton = 30 s
@@ -94,6 +95,9 @@ DUREE_PEAGE_ECRAN = 4.0                         # s à l'écran pour la fenêtre
 T_TRANSITION_PEAGE = 20.0                       # s de temps réel de part et d'autre de la fenêtre du péage
 FONDU_COURT = 3                                 # images de fondu entre deux photos non alignées
 MARGE_CABLE = 16                                # px : écart minimal entre le recadrage 360° et la zone effacée
+MARGE_IDENTIQUE = 100                           # images (version 4) : loi et photos de la v2 jusqu'à 100 images après la ville
+T_RACCORD_C = 20.0                              # s de temps réel (version 4) : passage de c_v2 à c_autoroute
+RECADRER_360 = False                            # version 3 : vues 360° recadrées ; version 4 : cadrage de la v2
 DT_LOI = 0.05                                   # s, pas d'intégration de la loi
 N_VOISINE = 12                                  # sous-vue sans photo : photo d'une sous-vue voisine à 12 sous-vues au plus
 AUTEURS_EXCLUS = hp.AUTEURS_EXCLUS
@@ -177,15 +181,18 @@ def facteur_affiche(k):
     return int(math.floor(k + 0.5)) if k < 19.5 else int(5 * math.floor(k / 5 + 0.5))
 
 
-def loi_de_temps(D):
+def loi_de_temps(D, variante="v4"):
     """Facteur instantané k(t) et temps écran τ(t) sur [h0, h1] (pas DT_LOI).
+    Loi de la version 2 (variante « v2 », calcul inchangé) :
     - v10(t) : vitesse GPS sur les 10 s centrées sur t (valeurs_10s, mêmes règles que les valeurs affichées) ;
     - loi : k = c · max(v10, V_PLANCHER)^EXPOSANT ;
     - arrêt avant départ [t_arret0, t_arret1] : k constant = durée de l'arrêt / DUREE_ARRET_ECRAN ;
     - après l'arrêt : log k passe de celui de l'arrêt à celui de la loi sur T_TRANSITION s (smoothstep) ;
-    - fenêtre du péage [tp0, tp1] (v10 < V_PEAGE autour du plus fort freinage) : k constant = durée / DUREE_PEAGE_ECRAN,
-      raccordé à la loi par T_TRANSITION_PEAGE s de transition (log k, smoothstep) de chaque côté ;
-    - c (bissection) : τ(h1) = N_ROUTE / FPS (28 s)."""
+    - c (bissection) : τ(h1) = N_ROUTE / FPS (28 s).
+    Version 4 : la loi v2 est reprise telle quelle (mêmes nombres) jusqu'à t_c0, MARGE_IDENTIQUE images après la fin de
+    la ville en v2 ; ensuite c passe progressivement (log c, smoothstep, T_RACCORD_C s) de c_v2 à c_autoroute ; fenêtre
+    du péage [tp0, tp1] (v10 < V_PEAGE autour du plus fort freinage) à k constant = durée / DUREE_PEAGE_ECRAN, raccordée
+    par T_TRANSITION_PEAGE s de chaque côté (comme en version 3) ; c_autoroute (bissection) : τ(h1) = 28 s."""
     TR = D["TR"]
     ta0, ta1 = D["t_arret"]
     tg = np.arange(D["h0"], D["h1"] + DT_LOI / 2, DT_LOI)
@@ -196,8 +203,34 @@ def loi_de_temps(D):
     ka = (ta1 - ta0) / DUREE_ARRET_ECRAN
     x = np.clip((tg - ta1) / T_TRANSITION, 0, 1)
     w = x * x * (3 - 2 * x)
+
+    def facteurs(c):                                     # loi v2 (code de la version 2, inchangé)
+        kv = c * np.maximum(v, V_PLANCHER) ** EXPOSANT
+        return np.where(tg <= ta1, ka, np.exp((1 - w) * math.log(ka) + w * np.log(kv)))
+
+    def ecran(k):
+        f = 1 / k
+        return np.r_[0, np.cumsum((f[1:] + f[:-1]) / 2 * DT_LOI)]
+
+    def bissection(fk):
+        lo, hi = 1e-4, 10.0
+        for _ in range(100):
+            c = math.sqrt(lo * hi)
+            if ecran(fk(c))[-1] > N_ROUTE / FPS:
+                lo = c
+            else:
+                hi = c
+        return c
+
+    c2 = bissection(facteurs)
+    k2 = facteurs(c2)
+    tau2 = ecran(k2)
+    # fin de la ville (définition de segments_loi) et fin de la zone identique à la v2
+    n60 = int(round(60 / DT_LOI))
+    run = np.convolve((v >= 90).astype(int), np.ones(n60, int), "full")[n60 - 1:]
+    t_ville = float(tg[int(np.flatnonzero((tg > ta1) & (run >= n60))[0])])
+    t_c0 = float(np.interp(np.interp(t_ville, tg, tau2) + MARGE_IDENTIQUE / FPS, tau2, tg))
     # fenêtre du péage : v10 sous V_PEAGE, autour du plus fort freinage (version 3)
-    TR = D["TR"]
     t_fr = float(TR["t"][TR["freinage"] == 1][0])
     i_fr = int(np.searchsorted(tg, t_fr))
     i_p0 = int(np.flatnonzero(v[:i_fr] >= V_PEAGE)[-1]) + 1          # premier point sous le seuil
@@ -210,27 +243,22 @@ def loi_de_temps(D):
     wp = np.where((tg >= tp0) & (tg <= tp1), 1.0,
                   np.where(tg < tp0, sm(np.clip(1 - (tp0 - tg) / T_TRANSITION_PEAGE, 0, 1)),
                            sm(np.clip(1 - (tg - tp1) / T_TRANSITION_PEAGE, 0, 1))))
+    rc = sm(np.clip((tg - t_c0) / T_RACCORD_C, 0, 1))
+    assert not wp[tg < t_c0 + T_RACCORD_C].any(), "la fenêtre du péage chevauche la zone identique à la v2"
 
-    def facteurs(c):
-        kv = c * np.maximum(v, V_PLANCHER) ** EXPOSANT
-        lk = np.where(tg <= ta1, math.log(ka), (1 - w) * math.log(ka) + w * np.log(kv))
-        return np.exp((1 - wp) * lk + wp * math.log(kp))
+    def facteurs4(ca):
+        kv = np.exp(math.log(c2) + rc * (math.log(ca) - math.log(c2))) * np.maximum(v, V_PLANCHER) ** EXPOSANT
+        lk = (1 - w) * math.log(ka) + w * np.log(kv)
+        return np.where(tg < t_c0, k2, np.exp((1 - wp) * lk + wp * math.log(kp)))
 
-    def ecran(k):
-        f = 1 / k
-        return np.r_[0, np.cumsum((f[1:] + f[:-1]) / 2 * DT_LOI)]
-
-    lo, hi = 1e-4, 10.0
-    for _ in range(100):
-        c = math.sqrt(lo * hi)
-        if ecran(facteurs(c))[-1] > N_ROUTE / FPS:
-            lo = c
-        else:
-            hi = c
-    k = facteurs(c)
-    tau = ecran(k)
-    return dict(tg=tg, v=v, k=k, tau=tau, c=c, k_arret=ka, v_interpolees=v_interp, peage=(tp0, tp1), k_peage=kp,
-                creux_peage=float(tg[i_cr]),
+    if variante == "v2":
+        k, c, tau = k2, c2, tau2
+    else:
+        c = bissection(facteurs4)
+        k = facteurs4(c)
+        tau = ecran(k)
+    return dict(tg=tg, v=v, k=k, tau=tau, c=c, c_v2=c2, k_arret=ka, v_interpolees=v_interp, peage=(tp0, tp1), k_peage=kp,
+                creux_peage=float(tg[i_cr]), t_ville=t_ville, t_c0=t_c0, variante=variante,
                 t_de_tau=lambda q: np.interp(q, tau, tg), k_de_t=lambda t: np.interp(t, tg, k),
                 tau_de_t=lambda t: np.interp(t, tg, tau), v_de_t=lambda t: np.interp(t, tg, v))
 
@@ -385,12 +413,9 @@ def photos(D):
 
 
 # ------------------------------------------------------------------ plan
-def etape_plan():
-    D = donnees()
-    LT = loi_de_temps(D)
-    # instants des sous-vues : temps écran régulier (25 i/s, 3 sous-vues par image), temps réel par la loi
-    tau_q = ((np.arange(N_ROUTE)[:, None] + (np.arange(NSOUS)[None, :] + 0.5) / NSOUS) / FPS).ravel()
-    th = LT["t_de_tau"](tau_q)
+def selection(D, th, forced=None):
+    """Choix d'une photo par sous-vue (instants th) : candidats, coûts et programmation dynamique (code de la version 2).
+    forced : {sous-vue: indice de photo} imposés (version 4 : photos de la v2 sur la ville et la marge qui suit)."""
     sq = np.interp(th, D["th"], D["s"])
     xq, yq = hl.pos_abscisse(D, sq)
     capq = hl.cap_route(D, sq)
@@ -459,6 +484,8 @@ def etape_plan():
             secours["360_recours_debut"] += len(c3) > 0
         cands.append(c)
         couts.append(cout)
+    for i, j in (forced or {}).items():                  # choix imposés (version 4 : photos de la v2)
+        cands[i], couts[i] = np.array([j]), np.array([0.0])
     BIG = 1e7
     Dp, back = couts[0].copy(), []
     for i in range(1, len(cands)):
@@ -478,6 +505,27 @@ def etape_plan():
         j = int(back[i - 1][j])
         ch[i - 1] = j
     ids = [int(cands[i][ch[i]]) for i in range(len(cands))]
+    return dict(sq=sq, xq=xq, yq=yq, capq=capq, P=P, px=px, py=py, az=az, e360=e360, e23=e23, eric_evitable=eric_evitable,
+                ids=ids, secours=secours, VIDE=VIDE)
+
+
+def etape_plan():
+    D = donnees()
+    LT = loi_de_temps(D)
+    # instants des sous-vues : temps écran régulier (25 i/s, 3 sous-vues par image), temps réel par la loi
+    tau_q = ((np.arange(N_ROUTE)[:, None] + (np.arange(NSOUS)[None, :] + 0.5) / NSOUS) / FPS).ravel()
+    th = LT["t_de_tau"](tau_q)
+    # version 4 : plan de la v2 recalculé (même loi, même code), ses photos imposées jusqu'à t_c0 (mêmes instants)
+    LT2 = loi_de_temps(D, "v2")
+    th2 = LT2["t_de_tau"](tau_q)
+    pref = np.flatnonzero(th2 < LT["t_c0"])
+    pref = pref[pref == np.arange(len(pref))]
+    assert np.array_equal(th[pref], th2[pref]), "instants de la zone identique différents de la v2"
+    ids2 = selection(D, th2)["ids"]
+    forced = {int(i): ids2[i] for i in pref}
+    S = selection(D, th, forced)
+    sq, xq, yq, capq, P, px, py, az = (S[k] for k in ("sq", "xq", "yq", "capq", "P", "px", "py", "az"))
+    e360, e23, eric_evitable, ids, secours, VIDE = (S[k] for k in ("e360", "e23", "eric_evitable", "ids", "secours", "VIDE"))
     L = []
     for i, j in enumerate(ids):
         if j == VIDE:
@@ -531,6 +579,9 @@ def etape_plan():
     seg = segments_loi(D, LT)
     c = LT["c"]
     loi = dict(formule=f"k(t) = c · max(v10(t), {V_PLANCHER:g} km/h)^{EXPOSANT:g}", c=c, k_arret=LT["k_arret"],
+               c_v2=LT["c_v2"], fin_ville=vr.hms(LT["t_ville"], True), fin_zone_identique_v2=vr.hms(LT["t_c0"], True),
+               raccord_c=f"log c passe de c_v2 à c sur {T_RACCORD_C:g} s de temps réel à partir de la fin de la zone identique",
+               sous_vues_imposees_v2=len(forced), images_imposees_v2=len(forced) // NSOUS,
                arret_ecran_s=DUREE_ARRET_ECRAN, transition_reel_s=T_TRANSITION, route_ecran_s=float(LT["tau"][-1]),
                facteur_a=dict((f"{x}_kmh", round(c * max(x, V_PLANCHER) ** EXPOSANT, 2)) for x in (25, 30, 50, 90, 110, 130)),
                facteur_min=float(LT["k"].min()), facteur_max=float(LT["k"].max()),
@@ -667,7 +718,7 @@ def base_plate(u, cad):
 
 PLUME = 40.0                                    # px : le masque de validité passe de 0 à 1 sur 40 px depuis le bord
 EPS_SECOURS = 0.01                              # poids de l'image de secours (bords répétés) là où aucune couche n'est valide
-VERSION_IMAGES = "v3"                           # entre dans la clé du cache des images
+VERSION_IMAGES = "v4"                           # entre dans la clé du cache des images
 
 
 def deformer(im, M):
@@ -722,13 +773,15 @@ def paliers(plan, n, D):
     return P, arret
 
 
-def fondus(P, n, aligne):
+def fondus(P, n, aligne, zone=None):
     """Pour chaque image : (indice du palier, indice du palier suivant ou None, al). Entre les ancres de deux paliers :
     - photos alignées (aligne(i, j) vrai) : fondu long, al = position entre les deux ancres ;
     - sinon (version 3) : photo tenue, puis fondu de FONDU_COURT images centré sur la limite des deux paliers
       (al = 1/4, 1/2, 3/4 pour 3 images, la moitié sur la 1re image du palier suivant), photo suivante tenue ensuite ;
       si l'un des deux paliers a FONDU_COURT images ou moins, il n'y a pas la place de tenir la photo : passage sec.
-    Un palier d'une image a son ancre sur l'image. aligne n'est appelé que s'il y a des images entre les deux ancres."""
+    Un palier d'une image a son ancre sur l'image. aligne n'est appelé que s'il y a des images entre les deux ancres.
+    zone (version 4) : booléen par image ; la règle de la version 3 ne s'applique qu'aux paires de paliers dont une image
+    intermédiaire est dans la zone (fenêtre du péage et ses transitions) ; ailleurs, fondu long comme en version 2."""
     out = [None] * n
     for i, p in enumerate(P):
         for k in range(p["a"], p["b"] + 1):
@@ -738,7 +791,7 @@ def fondus(P, n, aligne):
         ks = [k for k in range(n) if p["hi"] < k < q["lo"]]
         if not ks or not p["id"] or not q["id"]:
             continue
-        if aligne(i, i + 1):
+        if (zone is not None and not any(zone[k] for k in ks)) or aligne(i, i + 1):
             for k in ks:
                 out[k] = (i, i + 1, (k - p["hi"]) / (q["lo"] - p["hi"]))
         elif min(p["b"] - p["a"], q["b"] - q["a"]) + 1 <= FONDU_COURT:   # suites trop courtes pour tenir la photo :
@@ -888,7 +941,7 @@ def etape_brutes(n_images=None):
                  images_cadre_fixe=0, images_360=0)
     P, arret = paliers(plan, n, D)
     idx360 = [i for i, p in enumerate(P) if p["id"] and p["ligne"]["est_360"] == "True"]
-    rec = recadrages_360(P, meta, idx360) if idx360 else {}
+    rec = recadrages_360(P, meta, idx360) if idx360 and RECADRER_360 else {}
     (ICI / f"recadrages_360_{NOM}.json").write_text(json.dumps(list(rec.values()), ensure_ascii=False, indent=1), encoding="utf-8")
     imgs, seq_c = [], []
     fnb = ICI / f"sous_vues_{NOM}" / "photos_par_image.json"
@@ -901,9 +954,11 @@ def etape_brutes(n_images=None):
             if len(cache_im) > 6:
                 cache_im.pop(next(iter(cache_im)))
             r = P[i]["ligne"]
-            if r["est_360"] == "True":                   # vue avant recadrée à côté de la zone effacée (version 3)
+            if r["est_360"] == "True" and i in rec:      # vue avant recadrée à côté de la zone effacée (version 3)
                 q = rec[i]
                 cache_im[i] = np.clip(vue_recadree(r, meta, q["x0"], q["y0"], q["largeur"]), 0, 255).astype(np.uint8)
+            elif r["est_360"] == "True":                 # vue avant au cap de route, sans recadrage (versions 2 et 4)
+                cache_im[i] = np.clip(hl.vue(r, meta), 0, 255).astype(np.uint8)
             else:
                 cache_im[i] = base_plate(r["photo_id"], cadre(r))
         return cache_im[i]
@@ -916,7 +971,20 @@ def etape_brutes(n_images=None):
             stats["paires_fondu_alignees"] += Hm is not None
         return cache_H[(i, j)]
 
-    F = fondus(P, n, lambda i, j: homog(i, j) is not None)
+    LTc = hl.lire_csv(ICI / f"loi_temps_{NOM}.csv")
+    tci = np.array([float(r["t_huawei_epoch_s"]) for r in LTc])[:n]
+    pj = json.loads((ICI / f"plan_{NOM}.json").read_text(encoding="utf-8"))["loi_de_temps"]["segments"]["peage_transitions"]
+    jour = datetime.fromtimestamp(tci[0]).date()
+    ep = lambda x: datetime.combine(jour, datetime.strptime(x.replace(",", "."), "%H:%M:%S.%f").time()).timestamp()  # noqa: E731
+    zone = (tci >= ep(pj["debut"])) & (tci <= ep(pj["fin"]))      # fenêtre du péage et ses transitions
+    F = fondus(P, n, lambda i, j: homog(i, j) is not None, zone)
+    with open(ICI / f"sources_images_{NOM}.csv", "w", newline="", encoding="utf-8") as fh:   # sans position
+        w_ = csv.writer(fh, delimiter=";")
+        w_.writerow(["image", "palier", "photo", "palier_suivant", "photo_suivante", "alpha", "longueur_palier", "zone_peage", "arret"])
+        for k in range(n):
+            i, j, al = F[k]
+            w_.writerow([k, i, P[i]["id"], "" if j is None else j, "" if j is None else P[j]["id"], f"{al:.5f}",
+                         P[i]["b"] - P[i]["a"] + 1, int(zone[k]), int(arret[k])])
     for k in range(n):
         sv = plan[k * NSOUS:(k + 1) * NSOUS]
         c = sv[1]
@@ -954,8 +1022,12 @@ def etape_brutes(n_images=None):
             stats["images_fondu"] += 1
             stats["fondus_longs_alignes" if Hm is not None else "fondus_courts_non_alignes"] += 1
             nbs[cle] = ("fondu", int(Hm is not None))
-        elif c["est_360"] == "True":                     # vue avant recadrée du palier seule : la moyenne de 360° non
-            im = image_palier(i)                         # alignées dédouble l'image
+        elif c["est_360"] == "True" and i in rec:        # vue avant recadrée du palier seule (version 3)
+            im = image_palier(i)
+            stats["images_flou_1"] += 1
+            nbs[cle] = (1, 0)
+        elif c["est_360"] == "True":                     # vue avant de la sous-vue centrale seule (versions 2 et 4) : la
+            im = np.clip(hl.vue(c, meta), 0, 255).astype(np.uint8)   # moyenne de 360° non alignées dédouble l'image
             stats["images_flou_1"] += 1
             nbs[cle] = (1, 0)
         else:                                            # flou de mouvement : photos des sous-vues alignées sur la centrale

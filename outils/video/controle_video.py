@@ -12,7 +12,11 @@
      constant de la fenêtre du péage (durée de la fenêtre / 4 s) ;
 2. même calcul que la vidéo (hyperlapse_30s.valeurs_10s) aux centres des 195 pas de la figure 5 : doit redonner la figure 5 ;
 3. pic de vibrations et creux de vitesse autour du plus fort freinage ;
-4. loi de temps : durées à l'écran (arrêt, ville, autoroute, freinage, péage), facteurs ; images dans la fenêtre du péage.
+4. loi de temps : durées à l'écran (arrêt, ville, autoroute, freinage, péage), facteurs ; images dans la fenêtre du péage ;
+5. (version 4) images du MP4 v4 comparées à celles du MP4 v2 (décodées) et journaux d'incrustation, jusqu'à la fin de
+   la ville ; planches des images 0 à 200 de la v2 et de la v4 côte à côte (controle_v4/planche_v2_v4_*.png) ;
+6. (version 4) photos tenues plus de 6 images et passages secs, en v2, v3 et v4 (sources des images : v4 lue dans
+   sources_images_v4.csv ; v2 et v3 reconstituées depuis leur plan et leur règle de fondu).
 Sortie : analyse/2026-12-04/video_finale/controle_video.md (régénéré à chaque fois). La vérification à l'œil est
 écrite à la main dans controle_visuel.md, que ce script ne touche pas.
 Usage : python controle_video.py
@@ -78,6 +82,69 @@ def fenetre_brute(c, ft, t):
     return V, L, A
 
 
+def decoder(mp4, n):
+    """Les n premières images du MP4, décodées en RVB 8 bits."""
+    import imageio_ffmpeg
+    pr = subprocess.Popen([imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-i", str(mp4), "-frames:v", str(n), "-f", "rawvideo",
+                           "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+    taille = h30.W * h30.H * 3
+    for _ in range(n):
+        b = pr.stdout.read(taille)
+        if len(b) < taille:
+            break
+        yield np.frombuffer(b, np.uint8).reshape(h30.H, h30.W, 3)
+    pr.stdout.close()
+    pr.wait()
+
+
+def sources_reconstituees(nom, regle, D):
+    """Sources des images d'une version antérieure (plan_<nom>.csv) : paliers et fondus selon sa règle.
+    regle = "v2" : fondu long partout ; "v3" : règle de la version 3 partout, alignement des paires lu dans le cache des
+    images de la v3 (sous_vues_v3/photos_par_image.json : chaque fondu y garde son indicateur d'alignement)."""
+    plan = lire(FIN / f"plan_{nom}.csv", ";")
+    P, arret = h30.paliers(plan, h30.N_ROUTE, D)
+    if regle == "v2":
+        F = h30.fondus(P, h30.N_ROUTE, lambda i, j: True)
+    else:
+        al = {}
+        for k_, v_ in json.loads((FIN / f"sous_vues_{nom}" / "photos_par_image.json").read_text(encoding="utf-8")).items():
+            if v_[0] == "fondu":
+                a_, b_ = k_.split(":", 2)[2].split("@")[0].split(">")
+                al[(a_, b_)] = bool(v_[1])
+        inconnues = []
+
+        def aligne(i, j):
+            c_ = (P[i]["id"], P[j]["id"])
+            if c_ not in al:
+                inconnues.append(c_)
+            return al.get(c_, False)
+        F = h30.fondus(P, h30.N_ROUTE, aligne)
+        if inconnues:
+            raise SystemExit(f"{nom} : alignement inconnu pour {len(inconnues)} paire(s)")
+    return [dict(palier=i, suivant=j, alpha=a, longueur=P[i]["b"] - P[i]["a"] + 1, arret=bool(arret[k]), photo=P[i]["id"])
+            for k, (i, j, a) in enumerate(F)]
+
+
+def maintiens_coupes(S, zone):
+    """Photo tenue : suite d'images pures (sans fondu) sur la même photo, plus de 6 images. Passage sec : deux images
+    successives pures sur deux photos différentes, l'une des deux tenue 2 images ou plus (deux photos d'une image chacune
+    qui se suivent sont le défilement normal de l'hyperlapse, non compté)."""
+    pur = [x["suivant"] is None for x in S]
+    tenues, k = [], 0
+    while k < len(S):
+        j = k
+        while j + 1 < len(S) and pur[k] and pur[j + 1] and S[j + 1]["palier"] == S[k]["palier"]:
+            j += 1
+        if pur[k] and j - k + 1 > 6:
+            tenues.append(dict(de=k, a=j, n=j - k + 1, arret=S[k]["arret"], hors_arret=sum(not S[m]["arret"] for m in range(k, j + 1)),
+                               zone=any(zone[m] for m in range(k, j + 1))))
+        k = j + 1
+    coupes = [dict(image=k, zone=bool(zone[k] or zone[k - 1])) for k in range(1, len(S))
+              if pur[k] and pur[k - 1] and S[k]["palier"] != S[k - 1]["palier"]
+              and (S[k]["longueur"] >= 2 or S[k - 1]["longueur"] >= 2)]
+    return tenues, coupes
+
+
 def extraire(mp4, k, dest):
     import imageio_ffmpeg
     subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(mp4), "-vf", f"select=eq(n\\,{k})",
@@ -131,6 +198,9 @@ def main():
     # dans la fenêtre du péage : facteur constant = durée de la fenêtre / 4 s
     t_fin_tr = t_dep + h30.T_TRANSITION
     k_peage = (tp1 - tp0) / h30.DUREE_PEAGE_ECRAN
+    # version 4 : c de la v2 jusqu'à la fin de la zone identique, raccord, puis c de l'autoroute
+    c_v2 = loi.get("c_v2", loi["c"])
+    t_c0 = ep(loi["fin_zone_identique_v2"]) if "fin_zone_identique_v2" in loi else -np.inf
     dos = FIN / f"controle_{h30.NOM}"
     dos.mkdir(exist_ok=True)
     lignes, ok_tout = [], True
@@ -150,10 +220,10 @@ def main():
         kf = num(r["facteur"])
         if tp0 <= tk <= tp1:
             k_ind, k_nat = k_peage, "péage"
-        elif tk <= t_fin_tr or tp0 - h30.T_TRANSITION_PEAGE < tk < tp1 + h30.T_TRANSITION_PEAGE:
+        elif tk <= t_fin_tr or tp0 - h30.T_TRANSITION_PEAGE < tk < tp1 + h30.T_TRANSITION_PEAGE or t_c0 <= tk <= t_c0 + h30.T_RACCORD_C:
             k_ind, k_nat = np.nan, "transition"
         else:
-            k_ind, k_nat = loi["c"] * max(V, h30.V_PLANCHER) ** h30.EXPOSANT, "loi"
+            k_ind, k_nat = (c_v2 if tk < t_c0 else loi["c"]) * max(V, h30.V_PLANCHER) ** h30.EXPOSANT, "loi"
         okf = r["facteur_affiche"] == f"× {h30.facteur_affiche(kf)}" and (np.isnan(k_ind) or abs(k_ind / kf - 1) < 0.01)
         ok_tout &= all(eg)
         lignes.append(dict(nom=nom, k=k, tk=tk, img=img.name, aff=aff, heure=r["heure_affichee"], V=V, L=L, A=A, eg=eg,
@@ -198,7 +268,8 @@ def main():
       f"ici à partir du trajet par seconde ; « fenêtre centrée » = règles de la figure 5 appliquées aux données recalées sur "
       f"[image − 5 s, image + 5 s[ ; tolérance : moins de {SEUIL_DB:g} dB et {SEUIL_AV:g} m/s² entre la valeur affichée (non arrondie) "
       f"et la fenêtre centrée. Facteur « recalculé » : c · max(v10, 25)^1.5 avec la vitesse recalculée (sans objet pendant "
-      f"l'arrêt, les transitions et la fenêtre du péage) ; dans la fenêtre du péage, facteur constant = durée de la fenêtre / 4 s.\n")
+      f"l'arrêt, les transitions, le raccord de c et la fenêtre du péage) ; c = c de la v2 ({c_v2:.5f}) jusqu'à la fin de la zone "
+      f"identique à la v2, c de l'autoroute ({loi['c']:.5f}) ensuite ; dans la fenêtre du péage, facteur constant = durée de la fenêtre / 4 s.\n")
     w("| image | instant (Huawei) | heure affichée | facteur affiché (loi ; recalculé) | vitesse affichée / recalculée / fenêtre centrée | "
       "bruit affiché / recalculé / fenêtre centrée | vibrations affichées / recalculées / fenêtre centrée | écart à la fenêtre centrée "
       "(km/h ; dB ; m/s²) | affiché = recalculé | dans la tolérance |")
@@ -271,10 +342,93 @@ def main():
       f"facteur de ces images : {kc_peage.min():.3f} à {kc_peage.max():.3f} (durée de la fenêtre / 4 s = {k_peage:.3f}).\n")
     w(f"Images de route pendant l'arrêt avant départ : {pj['images_pendant_arret']} (1.5 s × 25 i/s = 37.5). Facteur des images : "
       f"{kc.min():.2f} à {kc.max():.2f} ; facteurs affichés : {', '.join('× ' + str(x) for x in q['facteurs_affiches'])}.\n")
+    if h30.NOM == "v4":
+        o.extend(sections_v4(J, T, D=h30.donnees(), dos=dos, tp=(tp0, tp1)))
     (FIN / "controle_video.md").write_text("\n".join(o) + "\n", encoding="utf-8")
     print("\n".join(o))
     print(json.dumps(dict(valeurs_egales=ok_tout, facteurs_ok=facteurs_ok, figure5_exacte=[float(x) for x in ex],
                           pic_ok=bool(pic_ok), hors_tolerance=n_hors), ensure_ascii=False))
+
+
+def sections_v4(J, T, D, dos, tp):
+    from PIL import Image, ImageDraw
+    o = []
+    w = o.append
+    LT4 = lire(FIN / "loi_temps_v4.csv", ";")
+    pj4 = json.loads((FIN / "plan_v4.json").read_text(encoding="utf-8"))
+    seg = pj4["loi_de_temps"]["segments"]
+    jour = datetime.fromtimestamp(num(LT4[0]["t_huawei_epoch_s"])).date()
+    ep = lambda x: datetime.combine(jour, datetime.strptime(x.replace(",", "."), "%H:%M:%S.%f").time()).timestamp()  # noqa: E731
+    t4 = np.array([num(r["t_huawei_epoch_s"]) for r in LT4])
+    k_ville = int(np.flatnonzero(t4 <= ep(seg["ville"]["fin"]))[-1])           # dernière image de la ville
+    # 5. identité avec la v2
+    J2 = lire(FIN / "incrustations_v2.csv", ";")
+    n_cmp = 400
+    diff_img, diff_txt = [], [k for k in range(n_cmp) if J2[k] != J[k]]
+    planche = []
+    for k, (a, b) in enumerate(zip(decoder(FIN / "hyperlapse_route_4-12_30s_v2.mp4", n_cmp), decoder(FIN / h30.MP4, n_cmp))):
+        if not np.array_equal(a, b):
+            diff_img.append((k, int((a != b).any(2).sum()), int(np.abs(a.astype(int) - b.astype(int)).max())))
+        if k <= 200:
+            planche.append((k, a[::6, ::6].copy(), b[::6, ::6].copy()))
+    for g in range(0, len(planche), 50):
+        lot = planche[g:g + 50]
+        tw, th_ = lot[0][1].shape[1], lot[0][1].shape[0]
+        S = Image.new("RGB", (5 * (2 * tw + 12), 10 * (th_ + 16)), (20, 20, 20))
+        d_ = ImageDraw.Draw(S)
+        for m, (k, a, b) in enumerate(lot):
+            x0, y0 = (m % 5) * (2 * tw + 12), (m // 5) * (th_ + 16)
+            S.paste(Image.fromarray(a), (x0, y0 + 14))
+            S.paste(Image.fromarray(b), (x0 + tw + 2, y0 + 14))
+            d_.text((x0 + 2, y0 + 1), f"{k} : v2 | v4" + ("" if not any(x[0] == k for x in diff_img) else " DIFFÉRENTES"), fill=(255, 230, 0))
+        S.save(dos / f"planche_v2_v4_{lot[0][0]:03d}_{lot[-1][0]:03d}.png")
+    prem = diff_img[0][0] if diff_img else None
+    w("## 5. Ville identique à la v2\n")
+    w(f"Images 0 à {n_cmp - 1} des deux MP4 décodées et comparées pixel par pixel ; journaux d'incrustation (`incrustations_v2.csv`, "
+      f"`incrustations_v4.csv` : heure, facteur, valeurs affichées et non arrondies) comparés ligne par ligne. Fin de la ville : "
+      f"{seg['ville']['fin'].replace(',', '.')}, dernière image de la ville n° {k_ville} (v2 et v4).\n")
+    ok_v = (prem is None or prem > k_ville) and all(k > k_ville for k in diff_txt)
+    w(f"- Images identiques à la v2 jusqu'à la fin de la ville (0 à {k_ville}), incrustations comprises : **{'oui' if ok_v else 'NON'}**.")
+    w(f"- Première image décodée différente : {prem if prem is not None else 'aucune avant ' + str(n_cmp)} ; première ligne d'incrustation "
+      f"différente : {diff_txt[0] if diff_txt else 'aucune'}. Fin de la zone où la loi et les photos de la v2 sont reprises : "
+      f"{pj4['loi_de_temps']['fin_zone_identique_v2'].replace(',', '.')} (image {pj4['loi_de_temps']['images_imposees_v2']}).")
+    if diff_img and prem <= k_ville:
+        w(f"- Images de la ville qui diffèrent : {', '.join(str(x[0]) for x in diff_img if x[0] <= k_ville)}.")
+    w(f"- Planches : `controle_v4/planche_v2_v4_*.png` (images 0 à 200, v2 à gauche, v4 à droite).\n")
+    # 6. photos tenues et passages secs
+    w("## 6. Photos tenues plus de 6 images et passages secs\n")
+    w("Photo tenue : suite d'images pures (sans fondu) sur la même photo, plus de 6 images (0.24 s). Passage sec : deux images "
+      "successives pures sur deux photos différentes, l'une des deux tenue 2 images ou plus (deux photos d'une seule image qui se "
+      "suivent sont le défilement normal de l'hyperlapse, non compté). « Péage » : image dans la fenêtre du péage ou ses "
+      "transitions (11:21:32.3 → 11:23:04.3).\n")
+    tz0, tz1 = ep(seg["peage_transitions"]["debut"]), ep(seg["peage_transitions"]["fin"])
+    res = {}
+    for nom in ("v2", "v3", "v4"):
+        if nom == "v4":
+            S = [dict(palier=int(r["palier"]), suivant=None if r["palier_suivant"] == "" else int(r["palier_suivant"]),
+                      alpha=float(r["alpha"]), longueur=int(r["longueur_palier"]), arret=r["arret"] == "1", photo=r["photo"])
+                 for r in lire(FIN / "sources_images_v4.csv", ";")]
+        else:
+            S = sources_reconstituees(nom, nom, D)
+        tt = np.array([num(r["t_huawei_epoch_s"]) for r in lire(FIN / f"loi_temps_{nom}.csv", ";")])
+        zone = (tt >= tz0) & (tt <= tz1)
+        res[nom] = maintiens_coupes(S, zone)
+        tenues, coupes = res[nom]
+        hors = [c for c in coupes if not c["zone"]]
+        w(f"**{nom}** : {len(tenues)} photo(s) tenue(s) plus de 6 images ; {len(coupes)} passage(s) sec(s), dont {len(hors)} hors du péage.\n")
+        for x in tenues:
+            w(f"- tenue : images {x['de']} à {x['a']} ({x['n']} images, {x['n'] / 25:.2f} s)"
+              + (f" — arrêt avant départ ({x['n'] - x['hors_arret']} images pendant l'arrêt, {x['hors_arret']} après)" if x["arret"] else "")
+              + (" — péage" if x["zone"] else ""))
+        if coupes:
+            w(f"- passages secs (image d'arrivée) : {', '.join(str(c['image']) + (' (péage)' if c['zone'] else '') for c in coupes)}")
+        w("")
+    t4n, c4n = res["v4"]
+    reste = [x for x in t4n if not x["zone"] and (not x["arret"] or x["hors_arret"] > 0)] + [c for c in c4n if not c["zone"]]
+    w(f"Hors de la fenêtre du péage et de ses transitions, il reste en v4 : "
+      f"{'aucune photo tenue ni passage sec' if not reste else str(len(reste)) + ' cas (voir la liste)'}, en dehors de l'arrêt avant départ.\n")
+    print(json.dumps(dict(ville_identique=ok_v, premiere_image_differente=prem, reste_v4=len(reste)), ensure_ascii=False))
+    return o
 
 
 if __name__ == "__main__":
