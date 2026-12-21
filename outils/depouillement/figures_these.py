@@ -1,0 +1,975 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Données des figures de thèse (CSV + PNG de contrôle), régénérées depuis Data/.
+
+Une commande, depuis la racine du dépôt :
+  analyse/.venv/Scripts/python.exe outils/depouillement/figures_these.py
+Options : --d2611 Data/2026-11-26_ambulance --d0412 Data/2026-12-04 --roles analyse/roles.json
+          --sortie analyse/figures_these --recalculer (ignore le cache des calculs longs)
+
+Data/ n'est que lu. Les calculs reprennent les fonctions de la chaîne (depouillement.py :
+analyser_audio, analyser_accel, inventaire, conventions de dsp.js / patient.js ;
+qualite.evenements pour le début du roulage ; sauts_blocs.sauts et recalage_trajet pour le
+recalage du WAV du 4/12 ; vibrations_gps pour le GPS et son recalage ; barres_bandes pour
+l'écart de vibration par tiers d'octave). Toute moyenne de plusieurs voies ou de plusieurs
+secondes est énergétique (moyenne des carrés de pression), jamais arithmétique en dB.
+
+Sorties (analyse/figures_these/) : figA_*, figB_*, fig2_* ... fig6_* (.csv et .png),
+verification_ralenti_0412.png, LISEZMOI.md, comparaison_document_20-12.csv, cache/.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+from scipy import signal
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import depouillement as dp  # noqa: E402
+import qualite  # noqa: E402
+import sauts_blocs  # noqa: E402
+import recalage_trajet as rt  # noqa: E402
+import barres_bandes as bb  # noqa: E402
+import vibrations_gps as vg  # noqa: E402
+
+import matplotlib  # noqa: E402
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+ACCENT, GRIS = "#0f4c5c", "#a7adb4"
+SEUIL_LAF_DBA = 80.0          # dépassements LAF comptés au-dessus de ce niveau
+SEP_EVT_S = 1.0               # deux dépassements séparés de moins de 1 s = un seul événement
+SEUILS_DEPASSEMENT = (45, 60, 65)
+V_ARRET_KMH = 2.0             # arrêt : vitesse GPS < 2 km/h (hyperlapse_30s, document 20/12)
+V_AUTOROUTE_KMH = 90.0
+SEUIL_DVDT = 0.8              # m/s², « freinage ou accélération forte » (document du 20/12, figure 4)
+LISSAGE_V_S = 3               # vitesse GPS lissée sur 3 points (1 Hz) avant dérivation (chaîne : freinage)
+OCTAVES = [31.5, 63, 125, 250, 500, 1000, 2000, 4000, 8000]
+VALIDE_MIN = 30               # secondes valides minimales par minute (convention de la chaîne)
+
+# Valeurs du document du 20/12 (« Mesures en ambulance : matériel et premiers résultats », docx)
+DOC = {
+    "26/11 LAeq roulage voie 0 (dB(A))": 68.9,
+    "26/11 durée de roulage (min)": 19.0,
+    "26/11 atténuation octave 125 Hz (dB)": -6.7,
+    "26/11 atténuation tiers d'octave 125 Hz (dB, rapport du 10/12)": -8.0,
+    "26/11 atténuation octave 500 Hz-8 kHz, min (dB)": 10.0,
+    "26/11 atténuation octave 500 Hz-8 kHz, max (dB)": 13.0,
+    "26/11 écart matelas 6-25 Hz, min (dB)": 4.0,
+    "26/11 écart matelas 6-25 Hz, max (dB)": 9.0,
+    "26/11 durée commune téléphones (min)": 21.0,
+    "04/12 a_v autoroute (m/s²)": 0.70,
+    "04/12 a_v freinage/accélération forte (m/s²)": 1.32,
+    "04/12 a_v à l'arrêt avant départ (m/s², demande du 21/12)": 0.44,
+    "04/12 LAeq à l'arrêt, médiane des LAeq 1 s 4 voies (dB(A), doc ≈ 50)": 50.0,
+    "04/12 LAeq autoroute (dB(A), ≈)": 74.0,
+    "04/12 minutes communes": 23,
+    "04/12 r(LAeq, vitesse)": 0.78,
+    "04/12 pente LAeq (dB(A) par 10 km/h)": 0.7,
+    "04/12 r(a_v, vitesse)": -0.35,
+    "04/12 r(a_v, vitesse) sans freinage": -0.03,
+    "04/12 r(a_v, LAeq)": 0.00,
+    "04/12 vitesse après le gros freinage (km/h)": 26.0,
+}
+
+
+# =====================================================================
+# Utilitaires
+# =====================================================================
+def ecrire_csv(chemin: Path, entetes, lignes, decimales=None):
+    with open(chemin, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, delimiter=",")
+        w.writerow(entetes)
+        for l in lignes:
+            row = []
+            for k, v in enumerate(l):
+                if v is None or (isinstance(v, float) and not np.isfinite(v)):
+                    row.append("")
+                elif isinstance(v, (float, np.floating)):
+                    d = decimales[k] if decimales else 3
+                    row.append(f"{float(v):.{d}f}")
+                else:
+                    row.append(str(v))
+            w.writerow(row)
+    return chemin
+
+
+def moy_energie_db(niveaux_db):
+    x = np.asarray(niveaux_db, float)
+    x = x[np.isfinite(x)]
+    return float(10 * np.log10(np.mean(10 ** (x / 10)))) if len(x) else float("nan")
+
+
+def cle_cache(*chemins):
+    h = hashlib.sha1()
+    for p in chemins:
+        st_ = Path(p).stat()
+        h.update(f"{Path(p).name}:{st_.st_size}:{int(st_.st_mtime)}".encode())
+    return h.hexdigest()[:12]
+
+
+def figure(titre, h=4.2):
+    fig, ax = plt.subplots(figsize=(10, h), dpi=120)
+    ax.set_title(titre, loc="left", fontsize=10.5)
+    ax.grid(alpha=0.3)
+    return fig, ax
+
+
+def heure(ts):
+    return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+
+
+# =====================================================================
+# Passe STFT par seconde (conventions de analyser_audio / bande_fine) + LAF échantillon
+# =====================================================================
+def passe_stft(wav: Path, txt: dict, voies_psd, fmax_psd, voie_bandes=None, voie_laf=None, t_max_s=None):
+    """Une lecture du WAV :
+    - DSP par seconde de 0 à fmax_psd pour voies_psd (Hann symétrique 32 768, 50 %, correction micro,
+      trame affectée à la seconde de son centre : comme bande_fine.py) ;
+    - pour voie_bandes : puissance par tiers d'octave Z et A (pondération analytique, comme tiers_A
+      de analyser_audio) sommée par seconde, avec le nombre de trames ;
+    - pour voie_laf : intervalles (échantillons) où LAF (HP 20 Hz, A IIR, Fast 0,125 s) > SEUIL_LAF_DBA."""
+    info = sf.info(str(wav))
+    fs = info.samplerate
+    n = info.frames if t_max_s is None else min(info.frames, int(t_max_s * fs))
+    N, hop = dp.NPERSEG_AUDIO, dp.NPERSEG_AUDIO // 2
+    win = dp.fenetre_hann(N)
+    echelle = 1 / (fs * (win ** 2).sum())
+    freqs = np.fft.rfftfreq(N, 1 / fs)
+    df = fs / N
+    corr = 10 ** (-dp.correction_micro_db(freqs) / 10)
+    poids_a = 10 ** (dp.ponderation_db(freqs, "A") / 10)
+    bornes = dp.bornes_tiers(freqs)
+    kmax = int(np.searchsorted(freqs, fmax_psd)) + 1
+    lues = sorted(set(voies_psd) | ({voie_bandes} if voie_bandes is not None else set()))
+    gains = {v: dp.PREF * 10 ** (txt["cal"][v] / 20) for v in set(lues) | ({voie_laf} if voie_laf is not None else set())}
+    nsec = n // fs
+    psd = np.zeros((nsec, len(voies_psd), kmax))
+    cpt = np.zeros(nsec)
+    bZ = np.zeros((nsec, len(dp.FREQ_TIERS)))
+    bA = np.zeros((nsec, len(dp.FREQ_TIERS)))
+    tampon = np.zeros((0, len(lues)))
+    debut, k_suiv = 0, 0
+    # LAF
+    alpha = 1 - math.exp(-1 / (dp.TAU_FAST * fs))
+    zi_hp, zi_a, zi_f = np.zeros(2), np.zeros(6), np.zeros(1)
+    seuil_e = dp.PREF ** 2 * 10 ** (SEUIL_LAF_DBA / 10)
+    intervalles, en_cours, lus = [], None, 0
+    for blk in sf.blocks(str(wav), blocksize=30 * fs, dtype="int16", always_2d=True, frames=n):
+        if voie_laf is not None:
+            p = blk[:, voie_laf] / 32768.0 * gains[voie_laf]
+            ph, zi_hp = signal.lfilter(dp.B_HP20, dp.A_HP20, p, zi=zi_hp)
+            pa, zi_a = signal.lfilter(dp.B_A, dp.A_A, ph, zi=zi_a)
+            laf, zi_f = signal.lfilter([alpha], [1, alpha - 1], pa ** 2, zi=zi_f)
+            dessus = laf > seuil_e
+            ch = np.flatnonzero(np.diff(np.r_[0, dessus.astype(np.int8), 0]))
+            for a, b in zip(ch[::2], ch[1::2]):
+                a, b = a + lus, b + lus
+                if en_cours is not None and a == en_cours[1]:
+                    en_cours[1] = b
+                else:
+                    if en_cours is not None:
+                        intervalles.append(tuple(en_cours))
+                    en_cours = [a, b]
+            # un intervalle se terminant en fin de bloc reste ouvert pour le bloc suivant
+            if en_cours is not None and en_cours[1] < lus + len(blk):
+                intervalles.append(tuple(en_cours))
+                en_cours = None
+        lus += len(blk)
+        tampon = np.vstack([tampon, np.column_stack([blk[:, v] / 32768.0 * gains[v] for v in lues])])
+        k_der = (debut + len(tampon) - N) // hop
+        if k_der >= k_suiv:
+            ks = np.arange(k_suiv, k_der + 1)
+            sec = ((ks * hop + N / 2) / fs).astype(int)
+            ok = sec < nsec
+            np.add.at(cpt, sec[ok], 1)
+            for j, v in enumerate(lues):
+                vues = np.lib.stride_tricks.sliding_window_view(tampon[:, j], N)[ks * hop - debut]
+                X = np.fft.rfft(vues * win, axis=1)
+                P = (X.real ** 2 + X.imag ** 2) * echelle
+                P[:, 1:-1] *= 2
+                Pc = P * corr
+                if v in voies_psd:
+                    np.add.at(psd[:, voies_psd.index(v)], sec[ok], Pc[ok, :kmax])
+                if v == voie_bandes:
+                    np.add.at(bZ, sec[ok], dp.puissance_tiers(Pc[ok], df, bornes))
+                    np.add.at(bA, sec[ok], dp.puissance_tiers(Pc[ok] * poids_a, df, bornes))
+            k_suiv = k_der + 1
+            garde = k_suiv * hop - debut
+            tampon, debut = tampon[garde:], debut + garde
+    if en_cours is not None:
+        intervalles.append(tuple(en_cours))
+    psd /= np.maximum(cpt, 1)[:, None, None]
+    return dict(fs=fs, nsec=nsec, freqs=freqs[:kmax], psd=psd, cpt=cpt, bZ=bZ, bA=bA, laf_intervalles=intervalles)
+
+
+def evenements_laf(intervalles, fs, s0, s1):
+    """Dépassements fusionnés si séparés de moins de SEP_EVT_S ; gardés si leur début tombe dans [s0, s1) (s)."""
+    evts = []
+    for a, b in sorted(intervalles):
+        if evts and a - evts[-1][1] < SEP_EVT_S * fs:
+            evts[-1][1] = max(evts[-1][1], b)
+        else:
+            evts.append([a, b])
+    return [(a / fs, b / fs) for a, b in evts if s0 <= a / fs < s1]
+
+
+# =====================================================================
+# Campagne du 26/11
+# =====================================================================
+def calc_2611(donnees: Path, roles: dict, cache: Path, recalculer: bool):
+    inv = dp.inventaire(donnees)
+    wav, txt_p = inv["wav"], inv["txt"]
+    txt = dp.lire_txt(txt_p)
+    fcache = cache / f"2611_{cle_cache(wav)}.npz"
+    if fcache.exists() and not recalculer:
+        z = np.load(fcache, allow_pickle=True)
+        au = z["au"].item()
+        ps = z["ps"].item()
+    else:
+        print("26/11 : analyse audio (analyser_audio) ...")
+        a = dp.analyser_audio(wav, txt, journal=lambda *_: None)
+        au = dict(secA=a["sec"]["A"], secLCpic=a["sec"]["LCpic"], prefs=a["prefs"], nsec=a["nsec"], fs=a["fs"], dixBF=a["dix"]["BF"],
+                  tiersZ=np.array([v["tiers_Z"] for v in a["voies"]]), LAeq=[v["LAeq"] for v in a["voies"]])
+        print("26/11 : passe STFT par seconde (voies 0, 1, 2) et LAF voie 0 ...")
+        ps = passe_stft(wav, txt, voies_psd=[1, 2], fmax_psd=2000.0, voie_bandes=0, voie_laf=0)
+        np.savez_compressed(fcache, au=np.array(au, dtype=object), ps=np.array(ps, dtype=object))
+    # début du roulage : définition de la chaîne (qualite.evenements : fin du 1er épisode de ralenti,
+    # raie 18-40 Hz de la voie 2 émergeant de plus de 20 dB)
+    ev = qualite.evenements(dict(sec_A=au["secA"], sec_LCpic=au["secLCpic"]), dict(freqs=ps["freqs"], psd=ps["psd"]), None, None)
+    # téléphones (ordre de l'inventaire, comme depouillement.main)
+    tels = []
+    for z in inv["zips"]:
+        p = dp.lire_phyphox(z)
+        if any("acceleration" in e.lower() for e in p["entetes"]):
+            tels.append(dict(ac=dp.preparer_accel(p), nom_court=p["modele"], modele=p["device"].get("deviceModel")))
+    return dict(wav=wav, txt=txt, au=au, ps=ps, ev=ev, tels=tels, roles=roles, donnees=donnees)
+
+
+def sync_tel(a, b, pas=0.1):
+    """Décalage téléphone / téléphone, recopié de depouillement.main (t_a = t_b + décalage)."""
+    ta0, tb0 = a["ac"]["t"][0], b["ac"]["t"][0]
+    na = int((a["ac"]["t"][-1] - ta0) / pas) + 1
+    nb_ = int((b["ac"]["t"][-1] - tb0) / pas) + 1
+    ea = dp.lisser_soustraire(dp.enveloppe_accel(a["ac"], pas, ta0, na), 301)
+    eb = dp.lisser_soustraire(dp.enveloppe_accel(b["ac"], pas, tb0, nb_), 301)
+    lags, r, nn = dp.correlation_masquee(ea, eb, -int(900 / pas), int(900 / pas), int(300 / pas))
+    i, j = dp.pic_et_marge(lags, r, int(5 / pas))
+    return dict(a=a["nom_court"], b=b["nom_court"], decalage_s=float(lags[i] * pas + ta0 - tb0), r=float(r[i]))
+
+
+def sync_audio_tel(dix_bf, tel, pas=0.1):
+    """Décalage audio / téléphone (t_wav = t_tel + décalage), recopié de depouillement.main."""
+    env_a = dp.lisser_soustraire(10 * np.log10(np.maximum(dix_bf.mean(1), 1e-30)), 301)
+    ac = tel["ac"]
+    t0 = ac["t"][0]
+    n_ = int((ac["t"][-1] - t0) / pas) + 1
+    env_t = dp.lisser_soustraire(dp.enveloppe_accel(ac, pas, t0, n_), 301)
+    lags, r, nn = dp.correlation_masquee(env_a, env_t, -int(5400 / pas), int(5400 / pas), int(300 / pas))
+    i, j = dp.pic_et_marge(lags, r, int(5 / pas))
+    return float(lags[i] * pas - t0), float(r[i])
+
+
+def dsp_z_fenetre(ac, t_a, t_b, nperseg=1024):
+    """DSP de Welch de l'axe z (temps du téléphone) sur [t_a, t_b], grille régulière avec trous."""
+    tg, x = dp.grille_reguliere(ac)
+    m = (tg >= t_a) & (tg <= t_b)
+    f, p, nseg = dp.welch_trous(x[m, 2].copy(), ac["fs"], nperseg)
+    return f, p, nseg, float(m.sum() / ac["fs"])
+
+
+def emergence_18_40(f, p):
+    m = (f >= 18) & (f <= 40)
+    return float(10 * np.log10(p[m].max() / np.median(p[m]))), float(f[m][np.argmax(p[m])])
+
+
+def fig_A(c, out):
+    au, ps, ev = c["au"], c["ps"], c["ev"]
+    s0, s1 = ev["debut_roulage"], au["nsec"]
+    pr = au["prefs"][0]
+    m = slice(s0, s1)
+    n_tr = ps["cpt"][m].sum()
+    LZ = dp.db(ps["bZ"][m].sum(0) / n_tr, pr)
+    LA = dp.db(ps["bA"][m].sum(0) / n_tr, pr)
+    garde = (dp.FREQ_TIERS >= 20) & (dp.FREQ_TIERS <= 10000)
+    f = dp.FREQ_TIERS[garde]
+    ecrire_csv(out / "figA_tiers_octave_voie0_roulage_2611.csv", ["f_centre_Hz", "L_dB", "LA_dBA"],
+               [(float(fc), float(a), float(b)) for fc, a, b in zip(f, LZ[garde], LA[garde])], [1, 1, 1])
+    la_tot = dp.db(ps["bA"][m].sum(0)[garde].sum() / n_tr, pr)
+    lz_tot = dp.db(ps["bZ"][m].sum(0)[garde].sum() / n_tr, pr)
+    la_iir = dp.db(au["secA"][m, 0].mean(), pr)
+    k_max = int(np.argmax(LZ[garde]))
+    fig, ax = figure(f"Tête du nouveau-né (26/11, roulage) : énergie surtout sous 200 Hz, maximum non pondéré à {f[k_max]:g} Hz ; "
+                     f"LAeq = {la_iir:.1f} dB(A)")
+    x = np.arange(len(f))
+    ax.bar(x - 0.2, LZ[garde], 0.4, color=GRIS, label="non pondéré (dB)")
+    ax.bar(x + 0.2, LA[garde], 0.4, color=ACCENT, label="pondéré A (dB(A))")
+    ax.set_xticks(x, [f"{v:g}" for v in f], rotation=60, fontsize=7)
+    ax.set_xlabel("fréquence centrale du tiers d'octave (Hz)")
+    ax.set_ylabel("niveau (dB réf. 20 µPa)")
+    ax.set_ylim(0, max(LZ[garde]) + 8)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out / "figA_tiers_octave_voie0_roulage_2611.png")
+    plt.close(fig)
+    return dict(s0=s0, s1=s1, duree_s=s1 - s0, la_iir=la_iir, la_somme_bandes=float(la_tot), lz_somme_bandes=float(lz_tot),
+                f_max=float(f[k_max]), corr_min=float(dp.correction_micro_db(20)), corr_max=float(dp.correction_micro_db(10000)))
+
+
+def fig_B(c, out):
+    au, ps, ev = c["au"], c["ps"], c["ev"]
+    s0, s1 = ev["debut_roulage"], au["nsec"]
+    la1 = dp.db(au["secA"][s0:s1, 0], au["prefs"][0])
+    niveaux = np.arange(40, 91)
+    pct = [float(100 * np.mean(la1 > L)) for L in niveaux]
+    ecrire_csv(out / "figB_depassement_LAeq1s_voie0_roulage_2611.csv", ["niveau_dBA", "pct_temps_au_dessus"],
+               [(int(L), p) for L, p in zip(niveaux, pct)], [0, 1])
+    au_dessus = {L: float(100 * np.mean(la1 > L)) for L in SEUILS_DEPASSEMENT}
+    evts = evenements_laf(ps["laf_intervalles"], au["fs"], s0, s1)
+    par_h = len(evts) / ((s1 - s0) / 3600)
+    fig, ax = figure(f"Tête du nouveau-né (26/11, roulage) : LAeq 1 s au-dessus de 45 dB(A) {au_dessus[45]:.0f} % du temps, "
+                     f"de 60 dB(A) {au_dessus[60]:.0f} %, de 65 dB(A) {au_dessus[65]:.0f} %")
+    ax.plot(niveaux, pct, color=ACCENT, lw=2)
+    for L in SEUILS_DEPASSEMENT:
+        ax.axvline(L, color=GRIS, lw=1, ls="--")
+    ax.set_xlabel("niveau LAeq 1 s (dB(A))")
+    ax.set_ylabel("temps au-dessus du niveau (%)")
+    ax.set_xlim(40, 90)
+    ax.set_ylim(0, 102)
+    fig.tight_layout()
+    fig.savefig(out / "figB_depassement_LAeq1s_voie0_roulage_2611.png")
+    plt.close(fig)
+    return dict(au_dessus=au_dessus, n_evts=len(evts), par_h=par_h, evts=evts[:5], la50=float(np.median(la1)))
+
+
+def fig_3(c, out):
+    au = c["au"]
+    vi, ve = c["roles"]["micro_interieur"], c["roles"]["micro_exterieur"]
+    Li, Le = au["tiersZ"][vi], au["tiersZ"][ve]
+    att = Le - Li
+    ecrire_csv(out / "fig3_attenuation_tiers_octave_2611.csv", ["f_centre_Hz", "L_exterieur_voie1_dB", "L_interieur_voie0_dB", "attenuation_dB"],
+               [(float(f), float(a), float(b), float(d)) for f, a, b, d in zip(dp.FREQ_TIERS, Le, Li, att)
+                if f * 2 ** (1 / 6) <= 22050], [2, 1, 1, 1])
+    oct_rows = []
+    for fo in OCTAVES:
+        k = int(np.argmin(np.abs(dp.FREQ_TIERS - fo)))
+        ks = [k - 1, k, k + 1]
+        Eo = 10 * np.log10(np.sum(10 ** (Le[ks] / 10)))
+        Io = 10 * np.log10(np.sum(10 ** (Li[ks] / 10)))
+        oct_rows.append((fo, float(Eo), float(Io), float(Eo - Io), [float(dp.FREQ_TIERS[j]) for j in ks], [float(att[j]) for j in ks],
+                         [float(10 ** (Li[j] / 10) / np.sum(10 ** (Li[ks] / 10))) for j in ks]))
+    ecrire_csv(out / "fig3_attenuation_octave_2611.csv", ["f_centre_Hz", "L_exterieur_voie1_dB", "L_interieur_voie0_dB", "attenuation_dB"],
+               [r[:4] for r in oct_rows], [1, 1, 1, 1])
+    o125 = next(r for r in oct_rows if r[0] == 125)
+    t125 = float(att[int(np.argmin(np.abs(dp.FREQ_TIERS - 125)))])
+    fig, axs = plt.subplots(1, 2, figsize=(12, 4.2), dpi=120, gridspec_kw=dict(width_ratios=[1, 2.2]))
+    fig.suptitle(f"La couveuse n'atténue pas les graves : {o125[3]:+.1f} dB à l'octave 125 Hz (plus de bruit dedans), "
+                 f"{min(r[3] for r in oct_rows if r[0] >= 500):.0f} à {max(r[3] for r in oct_rows if r[0] >= 500):.0f} dB de 500 Hz à 8 kHz (26/11)",
+                 x=0.01, ha="left", fontsize=10.5)
+    for ax, xs, ys, lab in ((axs[0], [r[0] for r in oct_rows], [r[3] for r in oct_rows], "octave"),
+                            (axs[1], [f for f in dp.FREQ_TIERS if f * 2 ** (1 / 6) <= 22050], [a for f, a in zip(dp.FREQ_TIERS, att) if f * 2 ** (1 / 6) <= 22050], "tiers d'octave")):
+        x = np.arange(len(xs))
+        ax.bar(x, ys, color=[ACCENT if v >= 0 else GRIS for v in ys])
+        ax.axhline(0, color="k", lw=0.8)
+        ax.set_xticks(x, [f"{v:g}" for v in xs], rotation=60, fontsize=7)
+        ax.set_xlabel(f"fréquence centrale de l'{lab} (Hz)" if lab == "octave" else f"fréquence centrale du {lab} (Hz)")
+        ax.set_ylabel("atténuation voie 1 − voie 0 (dB)")
+        ax.grid(alpha=0.3, axis="y")
+    fig.tight_layout()
+    fig.savefig(out / "fig3_attenuation_2611.png")
+    plt.close(fig)
+    return dict(octaves=oct_rows, t125=t125, o125=o125)
+
+
+def fig_4(c, out):
+    tels = c["tels"]
+    s = sync_tel(tels[0], tels[1])
+    tr = bb.transmissibilite_tiers(c["roles"], {"synchronisation": {"tel": s}}, c["donnees"])
+    bandes = [b for b in tr["bandes"] if 6.3 <= b["fc"] <= 40]
+    ecrire_csv(out / "fig4_ecart_vibration_verticale_matelas_2611.csv", ["f_centre_Hz", "ecart_dB"],
+               [(b["fc"], b["t_vertical_db"]) for b in bandes], [2, 1])
+    v = [b["t_vertical_db"] for b in bandes]
+    sel = [b["t_vertical_db"] for b in bandes if b["fc"] <= 25]
+    fig, ax = figure(f"Sur le matelas à gel, la vibration verticale est plus forte de {min(sel):.0f} à {max(sel):.0f} dB entre 6,3 et 25 Hz "
+                     f"(26/11, {tr['duree_s'] / 60:.0f} min communes)")
+    x = np.arange(len(bandes))
+    ax.bar(x, v, color=ACCENT)
+    ax.axhline(0, color="k", lw=0.8)
+    ax.set_xticks(x, [f"{b['fc']:g}" for b in bandes])
+    ax.set_xlabel("fréquence centrale du tiers d'octave (Hz)")
+    ax.set_ylabel("écart Huawei (matelas) − Redmi (fond) (dB)")
+    fig.tight_layout()
+    fig.savefig(out / "fig4_ecart_vibration_verticale_matelas_2611.png")
+    plt.close(fig)
+    return dict(sync=s, duree_s=tr["duree_s"], nperseg=tr["nperseg"], df=tr["df"], nseg=tr["nseg"], bandes=bandes,
+                min_6_25=min(sel), max_6_25=max(sel))
+
+
+# =====================================================================
+# Campagne du 04/12
+# =====================================================================
+def calc_0412(donnees: Path, cache: Path, recalculer: bool):
+    inv = dp.inventaire(donnees, "120307")
+    wav, txt = inv["wav"], dp.lire_txt(inv["txt"])
+    wav2 = donnees / "audio" / "123205.WAV"
+    txt2 = dp.lire_txt(wav2.with_suffix(".TXT"))
+    z_acc = next(z for z in inv["zips"] if "célération" in z.name or "celeration" in z.name.lower())
+    z_gps = next(z for z in inv["zips"] if "GPS" in z.name)
+    fcache = cache / f"0412_{cle_cache(wav, wav2)}.npz"
+    if fcache.exists() and not recalculer:
+        z = np.load(fcache, allow_pickle=True)
+        au, au2, sauts, psd_arret = (z[k].item() for k in ("au", "au2", "sauts", "psd_arret"))
+    else:
+        print("04/12 : analyse audio 120307 et 123205 (analyser_audio) ...")
+        a = dp.analyser_audio(wav, txt, journal=lambda *_: None)
+        au = dict(secA=a["sec"]["A"], dixBF=a["dix"]["BF"], prefs=a["prefs"], nsec=a["nsec"], duree_s=a["duree_s"])
+        a2 = dp.analyser_audio(wav2, txt2, journal=lambda *_: None)
+        au2 = dict(secA=a2["sec"]["A"], prefs=a2["prefs"], nsec=a2["nsec"], duree_s=a2["duree_s"])
+        print("04/12 : sauts aux frontières de blocs (sauts_blocs) ...")
+        sa = sauts_blocs.sauts(wav)
+        sauts = dict(communes_s=sa["communes_s"], duree_s=sa["duree_s"])
+        print("04/12 : DSP par seconde des 400 premières secondes (vérification du ralenti) ...")
+        psd_arret = passe_stft(wav, txt, voies_psd=[0, 1, 2, 3], fmax_psd=200.0, t_max_s=400)
+        psd_arret = dict(freqs=psd_arret["freqs"], psd=psd_arret["psd"])
+        np.savez_compressed(fcache, au=np.array(au, dtype=object), au2=np.array(au2, dtype=object),
+                            sauts=np.array(sauts, dtype=object), psd_arret=np.array(psd_arret, dtype=object))
+    # accéléromètre Huawei, ISO 2631-1 (z vertical), a_w² par seconde (vibrations_gps.par_seconde)
+    ph = dp.lire_phyphox(z_acc)
+    ac = dp.preparer_accel(ph)
+    res = dp.analyser_accel(ac, 2)
+    tc, ms = vg.par_seconde(res["pond"], res["fs"], res["tg"])
+    t_acc = ac["t0_abs"] + tc                                    # centres des secondes, horloge Huawei (epoch)
+    # recalage WAV 120307 / Huawei, segment par segment (recalage_trajet.main)
+    ea, et = rt.env_audio(au["dixBF"]), rt.env_tel(ac)
+    t0 = ac["t"][0]
+    coup = []
+    for cpos in sauts["communes_s"]:
+        if not coup or cpos - coup[-1] > 1:
+            coup.append(cpos)
+    duree = sauts["duree_s"]
+    bornes = [0.0] + coup + [duree]
+    glob = rt.pic(ea, et, t0, 0, duree, 0.0, 900.0, 300)
+    segs = []
+    for x, y in zip(bornes[:-1], bornes[1:]):
+        p = rt.pic(ea, et, t0, x + 0.2, y - 0.2, glob["decalage_s"], 10.0, min(30.0, 0.8 * (y - x)))
+        segs.append(dict(debut_s=x, fin_s=y, decalage_s=p["decalage_s"], r=p["r"]))
+    # LAeq 1 s des 4 voies (énergie moyenne des voies), horloge Huawei
+    t_son, e_son = [], []
+    for s in range(au["nsec"]):
+        if any(abs(s + 0.5 - cpos) < 0.5 for cpos in coup):
+            continue
+        k = min(max(int(np.searchsorted(bornes, s + 0.5) - 1), 0), len(segs) - 1)
+        t_son.append(ac["t0_abs"] + s + 0.5 - segs[k]["decalage_s"])
+        e_son.append(float(au["secA"][s].mean()))                 # Pa², moyenne énergétique des 4 voies
+    trou_txt = (txt2["debut"] - txt["fin"]).total_seconds()
+    t_d2 = duree - segs[-1]["decalage_s"] + trou_txt               # recalage_trajet : raccord par les TXT
+    for s in range(au2["nsec"]):
+        t_son.append(ac["t0_abs"] + t_d2 + s + 0.5)
+        e_son.append(float(au2["secA"][s].mean()))
+    t_son, e_son = np.array(t_son), np.array(e_son)
+    # GPS (vibrations_gps.lire_gps) et recalage GPS / accéléromètre (vibrations_gps.recalage)
+    g = vg.lire_gps(z_gps, 180.0)
+    rc = vg.recalage(g, ac, [0, 1])
+    d_gps = rc["decalage_s"]
+    t_gps = g["t0_sys"] + g["t"] + d_gps                          # horloge Huawei (epoch)
+    v_kmh = g["v"] * 3.6
+    brut = ~g["saut"] & np.isfinite(v_kmh)                        # points bruts (début compris), sauts retirés
+    # départ : fin du dernier bloc continu de points à v < 2 km/h avant le premier point gardé
+    lent = np.nan_to_num(v_kmh, nan=np.inf) < V_ARRET_KMH
+    i_garde0 = int(np.flatnonzero(g["garde"])[0])
+    i1 = int(np.flatnonzero(lent[:i_garde0])[-1])
+    i0 = i1
+    while i0 > 0 and lent[i0 - 1]:
+        i0 -= 1
+    t_depart = float(t_gps[i1])
+    # dérivée de la vitesse lissée sur 3 points (points bruts sans saut)
+    tb, vb = t_gps[brut], v_kmh[brut] / 3.6
+    vl = np.convolve(vb, np.ones(LISSAGE_V_S) / LISSAGE_V_S, mode="same")
+    dvdt = np.gradient(vl, tb)
+    dvdt[:1] = dvdt[-1:] = 0
+    return dict(ac=ac, res=res, t_acc=t_acc, ms=ms, t_son=t_son, e_son=e_son, segs=segs, coup=coup, g=g, rc=rc,
+                t_gps=t_gps, v_kmh=v_kmh, brut=brut, tb=tb, vb_kmh=vb * 3.6, dvdt=dvdt, t_depart=t_depart,
+                t_arret0=float(t_gps[i0]), psd_arret=psd_arret, prefs=au["prefs"], trou_txt=trou_txt)
+
+
+def av_de(ms_sel):
+    ms_sel = ms_sel[np.isfinite(ms_sel[:, 0])]
+    return (float(np.sqrt(np.sum(np.mean(ms_sel, 0)))), len(ms_sel)) if len(ms_sel) else (float("nan"), 0)
+
+
+def fig_2(c, out):
+    t_acc, ms = c["t_acc"], c["ms"]
+    # vitesse et dérivée au point GPS brut le plus proche (<= 1,5 s)
+    j = np.clip(np.searchsorted(c["tb"], t_acc), 1, len(c["tb"]) - 1)
+    j = np.where(np.abs(c["tb"][j - 1] - t_acc) < np.abs(c["tb"][j] - t_acc), j - 1, j)
+    proche = np.abs(c["tb"][j] - t_acc) <= 1.5
+    v, dv = c["vb_kmh"][j], c["dvdt"][j]
+    arret = t_acc <= c["t_depart"]
+    apres = (t_acc > c["t_depart"]) & proche
+    forte = apres & (np.abs(dv) > SEUIL_DVDT)
+    route = apres & ~forte & (v < V_AUTOROUTE_KMH)
+    auto = apres & ~forte & (v >= V_AUTOROUTE_KMH)
+    lignes = []
+    for nom, m, crit in (("arret_avant_depart", arret, f"du START du Huawei ({heure(c['ac']['t0_abs'])}) au départ ({heure(c['t_depart'])}), "
+                          f"vitesse GPS < {V_ARRET_KMH:g} km/h"),
+                         ("route_moins_de_90", route, f"après le départ, v < {V_AUTOROUTE_KMH:g} km/h et |dv/dt| <= {SEUIL_DVDT:g} m/s²"),
+                         ("autoroute_90_et_plus", auto, f"après le départ, v >= {V_AUTOROUTE_KMH:g} km/h et |dv/dt| <= {SEUIL_DVDT:g} m/s²"),
+                         ("freinage_ou_acceleration_forte", forte, f"après le départ, |dv/dt| > {SEUIL_DVDT:g} m/s² (vitesse GPS lissée sur 3 s)")):
+        a, n = av_de(ms[m])
+        lignes.append((nom, a, n, crit))
+    ecrire_csv(out / "fig2_av_par_situation_0412.csv", ["situation", "a_v_ms2", "duree_s", "critere"], lignes, [0, 3, 0, 0])
+    fig, ax = figure(f"Les freinages et accélérations fortes secouent le plus : a_v = {lignes[3][1]:.2f} m/s², contre {lignes[2][1]:.2f} sur autoroute "
+                     f"et {lignes[0][1]:.2f} à l'arrêt (04/12)")
+    x = np.arange(4)
+    ax.bar(x, [l[1] for l in lignes], color=[GRIS, GRIS, GRIS, ACCENT])
+    ax.set_xticks(x, ["arrêt avant départ", "route < 90 km/h", "autoroute ≥ 90 km/h", "freinage ou accél. forte"])
+    ax.set_ylabel("a_v ISO 2631-1 (m/s²)")
+    for xi, l in zip(x, lignes):
+        ax.annotate(f"{l[1]:.2f} m/s²\n{l[2]} s", (xi, l[1]), ha="center", va="bottom", fontsize=8)
+    ax.set_ylim(0, max(l[1] for l in lignes) * 1.25)
+    fig.tight_layout()
+    fig.savefig(out / "fig2_av_par_situation_0412.png")
+    plt.close(fig)
+    # sensibilité : points GPS (bruts sans sauts / gardés par vibrations_gps) et lissage de la vitesse
+    g = c["g"]
+    variantes = []
+    for nom_pts, masque in (("bruts sans sauts", c["brut"]), ("gardés (plage commune)", g["garde"])):
+        for lis in (1, 3, 5):
+            tb = c["t_gps"][masque]
+            vb = g["v"][masque]
+            vl = np.convolve(vb, np.ones(lis) / lis, mode="same") if lis > 1 else vb
+            d_ = np.gradient(vl, tb)
+            jj = np.clip(np.searchsorted(tb, t_acc), 1, len(tb) - 1)
+            jj = np.where(np.abs(tb[jj - 1] - t_acc) < np.abs(tb[jj] - t_acc), jj - 1, jj)
+            ok = (np.abs(tb[jj] - t_acc) <= 1.5) & (t_acc > c["t_depart"])
+            fo = ok & (np.abs(d_[jj]) > SEUIL_DVDT)
+            a1, n1 = av_de(ms[fo])
+            a2, n2 = av_de(ms[ok & ~fo & (vb[jj] * 3.6 >= V_AUTOROUTE_KMH)])
+            variantes.append((nom_pts, lis, a1, n1, a2, n2))
+    return dict(lignes=lignes, variantes=variantes,
+                non_classees=int(((t_acc > c["t_depart"]) & ~proche & np.isfinite(ms[:, 0])).sum()))
+
+
+def fig_5(c, out):
+    t0 = c["ac"]["t0_abs"] + c["res"]["tg"][0]
+    t_fin = c["ac"]["t0_abs"] + c["res"]["tg"][-1]
+    nb = int((t_fin - t0) // 10)
+    lignes = []
+    for k in range(nb):
+        a, b = t0 + 10 * k, t0 + 10 * (k + 1)
+        mv = (c["tb"] >= a) & (c["tb"] < b)
+        v = float(np.mean(c["vb_kmh"][mv])) if mv.sum() >= 5 else float("nan")
+        ms_ = (c["t_son"] >= a) & (c["t_son"] < b)
+        la = float(dp.db(np.mean(c["e_son"][ms_]), dp.PREF)) if ms_.sum() >= 5 else float("nan")
+        ma = (c["t_acc"] >= a) & (c["t_acc"] < b)
+        sel = c["ms"][ma]
+        sel = sel[np.isfinite(sel[:, 0])]
+        av = float(np.sqrt(np.sum(np.mean(sel, 0)))) if len(sel) >= 5 else float("nan")
+        lignes.append((10 * k + 5, heure(a + 5), v, la, av))
+    ecrire_csv(out / "fig5_trajet_pas10s_0412.csv", ["t_depuis_debut_s", "heure_huawei", "vitesse_GPS_kmh", "LAeq_4voies_dBA", "a_v_10s_ms2"],
+               lignes, [0, 0, 1, 1, 3])
+    T = np.array([l[0] for l in lignes]) / 60
+    V, L, A = (np.array([l[k] for l in lignes]) for k in (2, 3, 4))
+    arret = T * 60 <= c["t_depart"] - t0
+    fig, axs = plt.subplots(3, 1, figsize=(11, 7), dpi=120, sharex=True)
+    fig.suptitle(f"Le bruit suit la vitesse ({moy_energie_db(L[arret]):.0f} dB(A) à l'arrêt, {moy_energie_db(L[V >= 90]):.0f} dB(A) à 90 km/h et plus) ; "
+                 f"les vibrations culminent au freinage (04/12, pas de 10 s)", x=0.01, ha="left", fontsize=10.5)
+    for ax, y, lab in zip(axs, (V, L, A), ("vitesse GPS (km/h)", "LAeq 4 voies (dB(A))", "a_v sur 10 s (m/s²)")):
+        ax.plot(T, y, color=ACCENT, lw=1.4)
+        ax.set_ylabel(lab)
+        ax.grid(alpha=0.3)
+    axs[-1].set_xlabel(f"temps depuis le début ({heure(t0)}, heure Huawei) (min)")
+    fig.tight_layout()
+    fig.savefig(out / "fig5_trajet_pas10s_0412.png")
+    plt.close(fig)
+    return dict(t0=t0, n=len(lignes), L_arret=moy_energie_db(L[arret]), L_arret_med=float(np.nanmedian(L[arret])), L_90=moy_energie_db(L[V >= 90]),
+                av_arret_10s=float(np.sqrt(np.nanmean(A[arret] ** 2))))
+
+
+def fig_6(c, out):
+    g = c["g"]
+    gk = g["garde"]
+    t_gk, v_gk = c["t_gps"][gk], g["v"][gk] * 3.6
+    deb = max(t_gk[0], c["t_son"].min(), c["t_acc"].min())
+    fin = min(t_gk[-1], c["t_son"].max(), c["t_acc"].max())
+    # instant de la plus forte décélération (points gardés, vitesse lissée sur 3 s : vibrations_gps / chaîne)
+    vl = np.convolve(g["v"][gk], np.ones(3) / 3, mode="same")
+    dv = np.gradient(vl, t_gk)
+    dv[:2] = dv[-2:] = 0
+    i_fr = int(np.argmin(dv))
+    t_fr = float(t_gk[i_fr])
+    lignes = []
+    m = 0
+    while deb + 60 * (m + 1) <= fin + 30:
+        a, b = deb + 60 * m, min(deb + 60 * (m + 1), fin)
+        mv = (t_gk >= a) & (t_gk < b)
+        ms_ = (c["t_son"] >= a) & (c["t_son"] < b)
+        ma = (c["t_acc"] >= a) & (c["t_acc"] < b)
+        sel = c["ms"][ma]
+        sel = sel[np.isfinite(sel[:, 0])]
+        if mv.sum() >= VALIDE_MIN and ms_.sum() >= VALIDE_MIN and len(sel) >= VALIDE_MIN:
+            lignes.append((m + 1, heure(a), float(np.mean(v_gk[mv])), float(dp.db(np.mean(c["e_son"][ms_]), dp.PREF)),
+                           float(np.sqrt(np.sum(np.mean(sel, 0)))), int(a <= t_fr < b), int(min(mv.sum(), ms_.sum(), len(sel)))))
+        m += 1
+    ecrire_csv(out / "fig6_par_minute_0412.csv", ["minute", "heure_debut_huawei", "vitesse_kmh", "LAeq_4voies_dBA", "a_v_ms2", "freinage", "secondes_valides"],
+               lignes, [0, 0, 1, 1, 3, 0, 0])
+    V, L, A = (np.array([l[k] for l in lignes]) for k in (2, 3, 4))
+    F = np.array([l[5] for l in lignes]).astype(bool)
+    r = lambda x, y: float(np.corrcoef(x, y)[0, 1])  # noqa: E731
+    pente = float(np.polyfit(V, L, 1)[0] * 10)
+    rr = dict(r_LAeq_vitesse=r(L, V), pente_dBA_par_10kmh=pente, r_av_vitesse=r(A, V), r_av_vitesse_sans_freinage=r(A[~F], V[~F]),
+              r_av_LAeq=r(A, L), n_minutes=len(lignes), debut=heure(deb), fin=heure(fin), t_freinage=heure(t_fr),
+              v_avant=float(np.max(v_gk[max(0, i_fr - 15):i_fr + 1])), v_apres=float(np.min(v_gk[i_fr:i_fr + 15])),
+              decel_max=float(-dv[i_fr]))
+    with open(out / "fig6_coefficients_r_0412.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["grandeur", "valeur", "unite"])
+        for k, u in (("r_LAeq_vitesse", "sans unité"), ("pente_dBA_par_10kmh", "dB(A) par 10 km/h"), ("r_av_vitesse", "sans unité"),
+                     ("r_av_vitesse_sans_freinage", "sans unité"), ("r_av_LAeq", "sans unité"), ("n_minutes", "minutes")):
+            w.writerow([k, f"{rr[k]:.3f}" if isinstance(rr[k], float) else rr[k], u])
+    fig, axs = plt.subplots(1, 2, figsize=(12, 4.4), dpi=120)
+    fig.suptitle(f"Par minute (04/12, {len(lignes)} min) : le bruit suit la vitesse (r = {rr['r_LAeq_vitesse']:.2f}), "
+                 f"pas les vibrations (r = {rr['r_av_vitesse']:.2f} ; {rr['r_av_vitesse_sans_freinage']:.2f} sans la minute du freinage)",
+                 x=0.01, ha="left", fontsize=10.5)
+    for ax, y, lab in ((axs[0], L, "LAeq 4 voies (dB(A))"), (axs[1], A, "a_v (m/s²)")):
+        ax.scatter(V[~F], y[~F], color=GRIS, s=22, label="minutes")
+        ax.scatter(V[F], y[F], color=ACCENT, s=40, label="minute du freinage")
+        ax.set_xlabel("vitesse GPS moyenne (km/h)")
+        ax.set_ylabel(lab)
+        ax.grid(alpha=0.3)
+    axs[1].legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out / "fig6_par_minute_0412.png")
+    plt.close(fig)
+    return rr
+
+
+def verif_ralenti(c, c26, out):
+    """Raie de ralenti (18-40 Hz) avant le départ du 04/12, dans le son et dans l'accélération,
+    comparée au ralenti du 26/11 (même critère que qualite.evenements : émergence > 20 dB)."""
+    pa = c["psd_arret"]
+    f = pa["freqs"]
+    # secondes du WAV avant le départ (1er segment : t_huawei = t0_abs + s + 0,5 - décalage)
+    d0 = c["segs"][0]["decalage_s"]
+    s_dep = int(c["t_depart"] - c["ac"]["t0_abs"] + d0)
+    n = min(s_dep, pa["psd"].shape[0])
+    m = (f >= 18) & (f <= 40)
+    res_son = []
+    for j in range(4):
+        Lb = 10 * np.log10(pa["psd"][:n, j][:, m] / dp.PREF ** 2)
+        emer = Lb.max(1) - np.median(Lb, 1)
+        res_son.append(dict(voie=j, pct_s_emergence_20dB=float(100 * np.mean(emer > 20)), emergence_mediane_dB=float(np.median(emer)),
+                            f_pic_median_Hz=float(np.median(f[m][np.argmax(Lb, 1)]))))
+    Lm = 10 * np.log10(pa["psd"][:n].mean(0) / dp.PREF ** 2)          # DSP moyenne de l'arrêt, par voie
+    # chronologie par 30 s : part des secondes où la raie émerge de plus de 20 dB (voie 2) et LAeq 30 s (4 voies)
+    L2 = 10 * np.log10(pa["psd"][:n, 2][:, m] / dp.PREF ** 2)
+    em2 = L2.max(1) - np.median(L2, 1)
+    t_w0 = c["ac"]["t0_abs"] - d0
+    chrono = []
+    for k in range(0, n, 30):
+        sel = (c["t_son"] >= t_w0 + k) & (c["t_son"] < t_w0 + min(k + 30, n))
+        chrono.append((heure(t_w0 + k), float(100 * np.mean(em2[k:k + 30] > 20)), float(dp.db(np.mean(c["e_son"][sel]), dp.PREF))))
+    arr = c["t_son"] <= c["t_depart"]
+    la1_arret = dp.db(c["e_son"][arr], dp.PREF)
+    la_arret_med = float(np.median(la1_arret))
+    la_arret = float(dp.db(np.mean(c["e_son"][c["t_son"] <= c["t_depart"]]), dp.PREF))
+    # 26/11 : même critère sur la voie 2 pendant le ralenti (référence moteur tournant)
+    ps = c26["ps"]
+    m26 = (ps["freqs"] >= 18) & (ps["freqs"] <= 40)
+    r26 = c26["ev"]["debut_roulage"]
+    Lb26 = 10 * np.log10(ps["psd"][:r26, 1][:, m26] / dp.PREF ** 2)
+    emer26 = Lb26.max(1) - np.median(Lb26, 1)
+    # accélération : DSP de Welch (nperseg 1024) de l'axe z et de la somme, avant le départ et en roulage
+    ac, res = c["ac"], c["res"]
+    tg_abs = ac["t0_abs"] + res["tg"]
+    x = res["x"]
+    fs = res["fs"]
+
+    def dsp(msk, axes=(0, 1, 2)):
+        out_ = None
+        for k in axes:
+            xx = x[msk, k].copy()
+            fw, pw, nseg = dp.welch_trous(xx, fs, 1024)
+            out_ = pw if out_ is None else out_ + pw
+        return fw, out_
+
+    fa, pa_z = dsp(tg_abs <= c["t_depart"], (2,))
+    _, pr_z = dsp((tg_abs > c["t_depart"] + 120), (2,))
+    ma = (fa >= 18) & (fa <= 40)
+    em_acc = float(10 * np.log10(pa_z[ma].max() / np.median(pa_z[ma])))
+    f_acc = float(fa[ma][np.argmax(pa_z[ma])])
+    # 26/11 : accélération z pendant le ralenti (référence moteur tournant) et en roulage, téléphone recalé sur le son
+    ref26 = []
+    for tel in c26["tels"]:
+        dec, r = sync_audio_tel(c26["au"]["dixBF"], tel)
+        t_a, t_b = max(0.0 - dec, tel["ac"]["t"][0]), r26 - dec
+        if t_b - t_a < 15:
+            ref26.append(dict(tel=tel["nom_court"], decalage_s=dec, r=r, duree_ralenti_s=max(0.0, t_b - t_a)))
+            continue
+        f1, p1, n1, d1 = dsp_z_fenetre(tel["ac"], t_a, t_b)
+        f2, p2, n2, d2 = dsp_z_fenetre(tel["ac"], r26 - dec + 60, tel["ac"]["t"][-1])
+        e1, fp1 = emergence_18_40(f1, p1)
+        e2, fp2 = emergence_18_40(f2, p2)
+        ref26.append(dict(tel=tel["nom_court"], decalage_s=dec, r=r, duree_ralenti_s=d1, emergence_ralenti_dB=e1, f_pic_ralenti=fp1,
+                          emergence_roulage_dB=e2, f_pic_roulage=fp2, f=f1, p_ralenti=p1, p_roulage=p2))
+    fig, axs = plt.subplots(1, 3, figsize=(15, 4.2), dpi=120)
+    fig.suptitle(f"04/12 avant le départ : LAeq {la_arret:.0f} dB(A) ; raie 18-40 Hz émergeant de plus de 20 dB dans "
+                 f"{max(r['pct_s_emergence_20dB'] for r in res_son):.0f} % des secondes au plus (26/11 au ralenti : {100 * np.mean(emer26 > 20):.0f} %)",
+                 x=0.01, ha="left", fontsize=10.5)
+    for j in range(4):
+        axs[0].semilogx(f, Lm[j], color=ACCENT if j == 2 else GRIS, lw=1.6 if j == 2 else 0.9, label=f"voie {j}")
+    axs[0].axvspan(18, 40, color=GRIS, alpha=0.15)
+    axs[0].set_xlim(10, 200)
+    axs[0].set_xlabel("fréquence (Hz)")
+    axs[0].set_ylabel("DSP (dB réf. 20 µPa²/Hz)")
+    axs[0].legend(fontsize=7)
+    axs[0].grid(alpha=0.3, which="both")
+    axs[1].semilogy(fa, pa_z, color=ACCENT, lw=1.4, label="avant le départ")
+    axs[1].semilogy(fa, pr_z, color=GRIS, lw=1.0, label="en roulage")
+    axs[1].axvspan(18, 40, color=GRIS, alpha=0.15)
+    axs[1].set_xlim(0, 50)
+    axs[1].set_xlabel("fréquence (Hz)")
+    axs[1].set_ylabel("DSP accélération z ((m/s²)²/Hz)")
+    axs[1].legend(fontsize=7)
+    axs[1].grid(alpha=0.3, which="both")
+    axs[1].set_title("04/12, Huawei", fontsize=9)
+    ref = next((r for r in ref26 if "p_ralenti" in r), None)
+    if ref:
+        axs[2].semilogy(ref["f"], ref["p_ralenti"], color=ACCENT, lw=1.4, label="ralenti moteur (avant roulage)")
+        axs[2].semilogy(ref["f"], ref["p_roulage"], color=GRIS, lw=1.0, label="en roulage")
+        axs[2].axvspan(18, 40, color=GRIS, alpha=0.15)
+        axs[2].set_xlim(0, 50)
+        axs[2].set_xlabel("fréquence (Hz)")
+        axs[2].set_ylabel("DSP accélération z ((m/s²)²/Hz)")
+        axs[2].set_title(f"26/11, {ref['tel']} (référence moteur au ralenti)", fontsize=9)
+        axs[2].legend(fontsize=7)
+        axs[2].grid(alpha=0.3, which="both")
+    fig.tight_layout()
+    fig.savefig(out / "verification_ralenti_0412.png")
+    plt.close(fig)
+    # a_v avant le départ par minute (même calcul que fig. 2)
+    arret = c["t_acc"] <= c["t_depart"]
+    t_a = c["t_acc"][arret]
+    mins = []
+    for k in range(int((t_a[-1] - t_a[0]) // 60) + 1):
+        mm = arret & (c["t_acc"] >= t_a[0] + 60 * k) & (c["t_acc"] < t_a[0] + 60 * (k + 1))
+        a_, n_ = av_de(c["ms"][mm])
+        if n_ >= VALIDE_MIN:
+            mins.append((heure(t_a[0] + 60 * k), a_, n_))
+    # contribution des axes et de la bande < 2 Hz avant le départ
+    sel = c["ms"][arret]
+    sel = sel[np.isfinite(sel[:, 0])]
+    aw = np.sqrt(np.mean(sel, 0))
+    ref26 = [{k: v for k, v in r.items() if k not in ("f", "p_ralenti", "p_roulage")} for r in ref26]
+    return dict(ref26=ref26, son=res_son, la_arret=la_arret, la_arret_mediane=la_arret_med, chrono=chrono, pct26=float(100 * np.mean(emer26 > 20)), f26=c26["ev"]["f_ralenti_mediane"],
+                em_acc_dB=em_acc, f_acc=f_acc, minutes=mins, aw_axes=aw.tolist(), n_wav_s=n,
+                rms_z_brut_arret=float(np.sqrt(np.nanmean((x[tg_abs <= c["t_depart"], 2] - np.nanmean(x[tg_abs <= c["t_depart"], 2])) ** 2))))
+
+
+# =====================================================================
+# LISEZMOI et comparaison
+# =====================================================================
+def ecart_pct(doc, val):
+    return float("nan") if doc == 0 else 100 * (val - doc) / abs(doc)
+
+
+def ecrire_lisezmoi(out, R, comp):
+    A, B, F2, F3, F4, F5, F6, VR, C26, C04 = (R[k] for k in ("A", "B", "2", "3", "4", "5", "6", "VR", "c26", "c04"))
+    o = []
+    w = o.append
+    w("# Données des figures de thèse (`analyse/figures_these/`)\n")
+    w(f"Produit le {datetime.now():%d/%m/%Y %H:%M} par `outils/depouillement/figures_these.py` (une commande, depuis la racine du dépôt) :\n")
+    w("```\nanalyse/.venv/Scripts/python.exe outils/depouillement/figures_these.py\n```\n")
+    w("Données lues dans `Data/2026-11-26_ambulance` et `Data/2026-12-04` (jamais modifiées). Les calculs longs "
+      "(audio) sont mis en cache dans `cache/` ; `--recalculer` les refait. CSV : séparateur virgule, point décimal, "
+      "unités dans les noms de colonnes ; une cellule vide = valeur indisponible. PNG : figures de contrôle, pas de mise en page finale.\n")
+    w("**Conventions** : celles de `depouillement.py` (= `dsp.js`, `patient.js`). Pression = int16/32768 × 20 µPa × 10^(SPL/20) "
+      "(calibration du TXT). Spectres : Welch, Hann 32 768 points, 50 %, signal non filtré, **correction de la courbe typique du "
+      f"micro MP23ABS1 appliquée** (de {A['corr_min']:+.1f} dB à 20 Hz à {A['corr_max']:+.1f} dB à 10 kHz, interpolée en log f). "
+      "Niveaux intégrés (LAeq, LAF) : passe-haut 20 Hz puis pondération A IIR. Tiers d'octave : somme des raies entre fc·2^(±1/6) ; "
+      "pondération A des bandes par la formule analytique (comme `tiers_A`). Vibrations : ISO 2631-1, Wk (z vertical), Wd (x, y), "
+      "k = 1 ; a_v = √(Σ axes de la moyenne de a_w² sur la période). **Toute moyenne de voies ou de secondes est énergétique.**\n")
+
+    w("## Définitions retenues\n")
+    w(f"- **Roulage (26/11)** : définition de la chaîne (`qualite.evenements`, rapport du 10/12) : du début du roulage = fin du premier "
+      f"épisode de ralenti (raie de 18 à 40 Hz de la voie 2 émergeant de plus de 20 dB, ≥ 10 s) à la fin du WAV. Ici : seconde "
+      f"{A['s0']} à {A['s1']} du WAV 103711, soit **{A['duree_s']} s = {A['duree_s'] / 60:.1f} min** (document du 20/12 : « 19 min de roulage »). "
+      f"Raie de ralenti médiane : {C26['ev']['f_ralenti_mediane']:.2f} Hz.\n")
+    w(f"- **Dépassements LAF > {SEUIL_LAF_DBA:g} dB(A)** (voie 0) : LAF calculé échantillon par échantillon (passe-haut 20 Hz, A IIR, Fast "
+      f"0,125 s) ; un événement = une période au-dessus du seuil ; deux périodes séparées de moins de {SEP_EVT_S:g} s sont fusionnées ; "
+      "un événement compte s'il commence pendant le roulage.\n")
+    w(f"- **Départ (04/12)** : fin du dernier bloc continu de points GPS à v < {V_ARRET_KMH:g} km/h avant le premier point gardé par "
+      f"`vibrations_gps` (définition de `hyperlapse_30s.py`) : {heure(C04['t_arret0'])} → {heure(C04['t_depart'])} (heure Huawei). "
+      "« Arrêt avant départ » = du START du Huawei au départ (le GPS n'a pas de position avant 11:07:48 ; le véhicule est supposé immobile avant).\n")
+    w(f"- **Freinage ou accélération forte (04/12)** : |dv/dt| > {SEUIL_DVDT:g} m/s² (seuil du document du 20/12, figure 4), dv/dt = dérivée "
+      f"de la vitesse GPS (points bruts sans les sauts, 1 Hz) lissée sur {LISSAGE_V_S} points. Chaque seconde d'accélération prend la vitesse "
+      f"du point GPS le plus proche (à 1,5 s au plus). Route / autoroute : seuil de {V_AUTOROUTE_KMH:g} km/h. Secondes après le départ sans "
+      f"point GPS à 1,5 s : {F2['non_classees']} (non classées).\n")
+    w(f"- **Horloges (04/12)** : t_Huawei = t_GPS + {C04['rc']['decalage_s']:.1f} s (recalage `vibrations_gps.recalage`, R² = {C04['rc']['r2']:.2f}) ; "
+      "WAV 120307 recalé sur le Huawei segment par segment entre les blocs perdus (`recalage_trajet`) : "
+      + ", ".join(f"{s['decalage_s']:+.2f} s (r = {s['r']:.2f})" for s in C04["segs"])
+      + f" ; 123205 raccordé par les TXT (trou de {C04['trou_txt']:.2f} s).\n")
+    w("- **Plage commune (04/12, figure 6)** : intersection du son (120307 + 123205), des points GPS gardés par `vibrations_gps` (180 "
+      f"premières secondes et sauts exclus) et de l'accéléromètre : {F6['debut']} → {F6['fin']}. Minutes consécutives depuis le début ; "
+      f"minute gardée si au moins {VALIDE_MIN} s valides pour chaque grandeur. Minute du freinage = celle qui contient la plus forte "
+      f"décélération (vitesse GPS gardée lissée sur 3 s, comme `hyperlapse.freinage`) : {F6['t_freinage']}, {F6['decel_max']:.1f} m/s², "
+      f"de {F6['v_avant']:.0f} à {F6['v_apres']:.0f} km/h (extrêmes à ±15 s).\n")
+    w("- **Figure 5** : pas de 10 s depuis le START du Huawei ; vitesse = moyenne des points GPS bruts (sans sauts) du pas ; LAeq = moyenne "
+      "énergétique des 4 voies et des secondes du pas ; a_v sur les secondes du pas ; valeur vide si moins de 5 s valides. Les rôles des "
+      "4 voies du 04/12 ne sont pas renseignés : « 4 voies » = les 4 micros, quelle que soit leur position.\n")
+
+    w("## Résultats à reprendre\n")
+    w(f"**A. Tiers d'octave, tête du nouveau-né (voie 0), roulage du 26/11.** LAeq (IIR) = {A['la_iir']:.1f} dB(A) ; somme des tiers "
+      f"d'octave A de 20 Hz à 10 kHz = {A['la_somme_bandes']:.1f} dB(A) (écart dû au passe-haut 20 Hz, à la correction micro et aux deux "
+      f"implémentations de la pondération A) ; maximum non pondéré à {A['f_max']:g} Hz.\n")
+    w(f"**B. Dépassements, voie 0, roulage du 26/11** : durée de roulage {A['duree_s']} s ({A['duree_s'] / 60:.1f} min). LAeq 1 s au-dessus de "
+      + ", ".join(f"{L} dB(A) : {B['au_dessus'][L]:.1f} % du temps" for L in SEUILS_DEPASSEMENT)
+      + f". LAF > {SEUIL_LAF_DBA:g} dB(A) : **{B['n_evts']} événements**, soit **{B['par_h']:.1f} par heure** de roulage. Médiane des LAeq 1 s : {B['la50']:.1f} dB(A).\n")
+    w("**2. a_v par situation, 04/12 (Huawei)** :\n")
+    w("| situation | a_v (m/s²) | durée (s) |\n|---|---|---|")
+    for l in F2["lignes"]:
+        w(f"| {l[0]} | {l[1]:.3f} | {l[2]} |")
+    w("")
+    w(f"Sensibilité de a_v « freinage ou accélération forte » à la définition (seuil {SEUIL_DVDT:g} m/s²) ; la méthode exacte du document du 20/12 "
+      "(1,32 m/s²) n'est pas consignée :\n")
+    w("| points GPS | lissage de la vitesse (points) | a_v forte (m/s²) | durée (s) | a_v autoroute (m/s²) | durée (s) |\n|---|---|---|---|---|---|")
+    for v_ in F2["variantes"]:
+        w(f"| {v_[0]} | {v_[1]} | {v_[2]:.3f} | {v_[3]} | {v_[4]:.3f} | {v_[5]} |")
+    w("")
+    w("Retenu dans le CSV : points bruts sans sauts, lissage sur 3 points : ils couvrent aussi le départ (11:09-11:10:49), exclu des points "
+      "gardés. L'a_v « autoroute » ne dépend pas de ce choix (0,70 m/s²) ; l'a_v « forte » repose sur moins d'une minute de données.\n")
+    o125 = F3["o125"]
+    w(f"**3. Atténuation de la couveuse (voie 1 − voie 0), tout l'enregistrement du 26/11.** Octave 125 Hz : **{o125[3]:+.1f} dB** ; "
+      f"tiers d'octave 125 Hz : **{F3['t125']:+.1f} dB**. L'octave 125 Hz regroupe les tiers 100, 125 et 160 Hz "
+      f"({', '.join(f'{f:g} Hz : {a:+.1f} dB' for f, a in zip(o125[4], o125[5]))}). Sa valeur est le rapport des énergies totales, "
+      f"pas la moyenne des écarts : le tiers 125 Hz pèse {100 * o125[6][1]:.0f} % de l'énergie intérieure de l'octave, 100 Hz "
+      f"{100 * o125[6][0]:.0f} %, 160 Hz {100 * o125[6][2]:.0f} %. L'écart entre −8,0 dB (tiers) et la valeur par octave vient donc "
+      "du mélange avec les tiers voisins, moins défavorables ; les deux chiffres sont exacts, ils ne mesurent pas la même bande.\n")
+    w(f"**4. Écart de vibration verticale matelas − fond de couveuse (26/11)** : {F4['min_6_25']:.1f} à {F4['max_6_25']:.1f} dB entre 6,3 et 25 Hz ; "
+      f"plage commune {F4['duree_s'] / 60:.1f} min ; décalage téléphones {F4['sync']['decalage_s']:.1f} s (r = {F4['sync']['r']:.2f}) ; "
+      f"Welch {F4['nperseg']} points, Δf = {F4['df']:.3f} Hz, {F4['nseg']} segments ; écart = 10·log10(Σ DSP z Huawei / Σ DSP z Redmi) "
+      "sur les raies de la bande (`barres_bandes.transmissibilite_tiers`). Les téléphones ne sont pas étalonnés entre eux.\n")
+    w(f"**5. Trajet du 04/12, pas de 10 s** : {F5['n']} pas ; LAeq à l'arrêt = {F5['L_arret']:.1f} dB(A) en moyenne énergétique des pas, médiane des pas {F5['L_arret_med']:.1f} dB(A) (activité à bord jusqu'à 11:06) ; à 90 km/h et plus ≈ {F5['L_90']:.1f} dB(A).\n")
+    w(f"**6. Par minute, 04/12** : {F6['n_minutes']} minutes ; r(LAeq, vitesse) = {F6['r_LAeq_vitesse']:.2f} (pente {F6['pente_dBA_par_10kmh']:.2f} dB(A) "
+      f"par 10 km/h) ; r(a_v, vitesse) = {F6['r_av_vitesse']:.2f}, {F6['r_av_vitesse_sans_freinage']:.2f} sans la minute du freinage ; "
+      f"r(a_v, LAeq) = {F6['r_av_LAeq']:.2f}. Ces r sont descriptifs : des minutes successives ne sont pas indépendantes.\n")
+
+    w("## Vérification : le moteur tournait-il avant le départ du 04/12 ?\n")
+    w(f"- **Son** (WAV 120307, {VR['n_wav_s']} premières secondes, jusqu'au départ) : LAeq des 4 voies = {VR['la_arret']:.1f} dB(A) en moyenne "
+      f"énergétique, **médiane des LAeq 1 s = {VR['la_arret_mediane']:.1f} dB(A)** (la moyenne est tirée par l'activité des deux premières minutes). "
+      "Critère de la chaîne (raie de 18 à 40 Hz émergeant de plus de 20 dB de la médiane de la bande, seconde par seconde) : "
+      + "; ".join(f"voie {r['voie']} : {r['pct_s_emergence_20dB']:.0f} % des secondes (émergence médiane {r['emergence_mediane_dB']:.1f} dB, "
+                  f"pic médian {r['f_pic_median_Hz']:.1f} Hz)" for r in VR["son"])
+      + f". Référence moteur au ralenti, 26/11 (voie 2, avant le roulage) : {VR['pct26']:.0f} % des secondes, raie à {VR['f26']:.2f} Hz.\n")
+    w("- **Référence 26/11 (moteur au ralenti avant le roulage)**, accélération z, Welch 1024 points, téléphone recalé sur le son : "
+      + "; ".join(f"{r['tel']} (t_WAV = t_tel {r['decalage_s']:+.1f} s, r = {r['r']:.2f}) : "
+                  + (f"{r['duree_ralenti_s']:.0f} s de ralenti enregistrées, pic 18-40 Hz à {r['f_pic_ralenti']:.1f} Hz émergeant de "
+                     f"{r['emergence_ralenti_dB']:.1f} dB (en roulage : {r['f_pic_roulage']:.1f} Hz, {r['emergence_roulage_dB']:.1f} dB)"
+                     if "emergence_ralenti_dB" in r else f"seulement {r['duree_ralenti_s']:.0f} s de ralenti enregistrées, non analysé")
+                  for r in VR["ref26"]) + ".\n")
+    w(f"- **Accélération 04/12** (Huawei, axe z, avant le départ, Welch 1024 points) : pic de 18 à 40 Hz à {VR['f_acc']:.1f} Hz, "
+      f"{VR['em_acc_dB']:.1f} dB au-dessus de la médiane de la bande. a_w avant le départ par axe (x, y, z) : "
+      + ", ".join(f"{a:.3f}" for a in VR["aw_axes"]) + " m/s² ; RMS brut de z : " + f"{VR['rms_z_brut_arret']:.3f} m/s².\n")
+    w("- Chronologie par 30 s (voie 2 : part des secondes où la raie émerge de plus de 20 dB ; LAeq 30 s des 4 voies) : "
+      + "; ".join(f"{h} : {p_:.0f} %, {l_:.1f} dB(A)" for h, p_, l_ in VR["chrono"]) + ".\n")
+    w("- a_v par minute avant le départ : " + "; ".join(f"{h} : {a:.2f} m/s² ({n} s)" for h, a, n in VR["minutes"]) + ".\n")
+    w("- Figure : `verification_ralenti_0412.png` (DSP du son par voie avant le départ ; DSP de l'accélération z avant le départ et en roulage).\n")
+    ref = next((r for r in VR["ref26"] if "emergence_ralenti_dB" in r), None)
+    son_ok = max(r["pct_s_emergence_20dB"] for r in VR["son"]) > 50
+    acc_ok = VR["em_acc_dB"] > 10 and abs(VR["f_acc"] - (ref["f_pic_ralenti"] if ref else VR["f26"])) < 2
+    w("- **Lecture [Interprétation]** : "
+      + (f"le moteur tournait très probablement au ralenti avant le départ. La raie du ralenti du 26/11 (≈ {VR['f26']:.1f} Hz) se retrouve "
+         f"dans le son (≈ {VR['son'][2]['f_pic_median_Hz']:.1f} Hz) et dans l'accélération du Huawei ({VR['f_acc']:.1f} Hz, {VR['em_acc_dB']:.0f} dB "
+         "d'émergence) ; dans le son, elle n'est masquée que pendant les phases bruyantes. Les ≈ 0,4 m/s² d'avant le départ ne sont donc pas "
+         "le bruit propre du téléphone : ils contiennent la vibration du moteur et l'activité à bord (bruit élevé jusqu'à 11:06). Le bruit propre "
+         "du téléphone n'est pas mesurable avec ces données (il faudrait un enregistrement moteur coupé, téléphone immobile)."
+         if son_ok and acc_ok else
+         "les indices ne concordent pas (voir les chiffres ci-dessus) ; la présence du moteur n'est pas établie.") + "\n")
+
+    w("## Écarts avec le document du 20/12 (> 5 %)\n")
+    w("Fichier complet : `comparaison_document_20-12.csv`. Écart relatif = (recalculé − document) / |document|.\n")
+    w("| grandeur | document | recalculé | écart |\n|---|---|---|---|")
+    for g_, d, v, e in comp:
+        w(f"| {g_} | {d:g} | {v:.3f} | {'' if not np.isfinite(e) else f'{e:+.1f} %'}{' **> 5 %**' if np.isfinite(e) and abs(e) > 5 else ''} |")
+    w("")
+    w("## Fichiers\n")
+    for p in sorted(out.glob("*.csv")) + sorted(out.glob("*.png")):
+        w(f"- `{p.name}`")
+    (out / "LISEZMOI.md").write_text("\n".join(o) + "\n", encoding="utf-8")
+
+
+def main():
+    racine = Path(__file__).resolve().parents[2]
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--d2611", type=Path, default=racine / "Data/2026-11-26_ambulance")
+    ap.add_argument("--d0412", type=Path, default=racine / "Data/2026-12-04")
+    ap.add_argument("--roles", type=Path, default=racine / "analyse/roles.json")
+    ap.add_argument("--sortie", type=Path, default=racine / "analyse/figures_these")
+    ap.add_argument("--recalculer", action="store_true")
+    a = ap.parse_args()
+    out = a.sortie
+    cache = out / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    roles = json.loads(a.roles.read_text(encoding="utf-8"))
+    R = {}
+    c26 = calc_2611(a.d2611, roles, cache, a.recalculer)
+    R["c26"] = c26
+    R["A"] = fig_A(c26, out)
+    R["B"] = fig_B(c26, out)
+    R["3"] = fig_3(c26, out)
+    print("26/11 : synchronisation des téléphones et écart par tiers d'octave ...")
+    R["4"] = fig_4(c26, out)
+    c04 = calc_0412(a.d0412, cache, a.recalculer)
+    R["c04"] = c04
+    R["2"] = fig_2(c04, out)
+    R["5"] = fig_5(c04, out)
+    R["6"] = fig_6(c04, out)
+    R["VR"] = verif_ralenti(c04, c26, out)
+    # comparaison au document du 20/12
+    oct_ = {r[0]: r[3] for r in R["3"]["octaves"]}
+    hauts = [oct_[f] for f in (500, 1000, 2000, 4000, 8000)]
+    sit = {l[0]: l[1] for l in R["2"]["lignes"]}
+    val = {
+        "26/11 LAeq roulage voie 0 (dB(A))": R["A"]["la_iir"],
+        "26/11 durée de roulage (min)": R["A"]["duree_s"] / 60,
+        "26/11 atténuation octave 125 Hz (dB)": oct_[125],
+        "26/11 atténuation tiers d'octave 125 Hz (dB, rapport du 10/12)": R["3"]["t125"],
+        "26/11 atténuation octave 500 Hz-8 kHz, min (dB)": min(hauts),
+        "26/11 atténuation octave 500 Hz-8 kHz, max (dB)": max(hauts),
+        "26/11 écart matelas 6-25 Hz, min (dB)": R["4"]["min_6_25"],
+        "26/11 écart matelas 6-25 Hz, max (dB)": R["4"]["max_6_25"],
+        "26/11 durée commune téléphones (min)": R["4"]["duree_s"] / 60,
+        "04/12 a_v autoroute (m/s²)": sit["autoroute_90_et_plus"],
+        "04/12 a_v freinage/accélération forte (m/s²)": sit["freinage_ou_acceleration_forte"],
+        "04/12 a_v à l'arrêt avant départ (m/s², demande du 21/12)": sit["arret_avant_depart"],
+        "04/12 LAeq à l'arrêt, médiane des LAeq 1 s 4 voies (dB(A), doc ≈ 50)": R["VR"]["la_arret_mediane"],
+        "04/12 LAeq autoroute (dB(A), ≈)": R["5"]["L_90"],
+        "04/12 minutes communes": R["6"]["n_minutes"],
+        "04/12 r(LAeq, vitesse)": R["6"]["r_LAeq_vitesse"],
+        "04/12 pente LAeq (dB(A) par 10 km/h)": R["6"]["pente_dBA_par_10kmh"],
+        "04/12 r(a_v, vitesse)": R["6"]["r_av_vitesse"],
+        "04/12 r(a_v, vitesse) sans freinage": R["6"]["r_av_vitesse_sans_freinage"],
+        "04/12 r(a_v, LAeq)": R["6"]["r_av_LAeq"],
+        "04/12 vitesse après le gros freinage (km/h)": R["6"]["v_apres"],
+    }
+    comp = [(k, DOC[k], float(val[k]), ecart_pct(DOC[k], float(val[k]))) for k in DOC]
+    ecrire_csv(out / "comparaison_document_20-12.csv", ["grandeur", "valeur_document", "valeur_recalculee", "ecart_relatif_pct"],
+               comp, [0, 3, 3, 1])
+    ecrire_lisezmoi(out, R, comp)
+    resume = {k: v for k, v in R.items() if k not in ("c26", "c04")}
+    (cache / "resume.json").write_text(json.dumps(resume, indent=1, ensure_ascii=False, default=str), encoding="utf-8")
+    print(json.dumps({k: v for k, v in resume.items() if k != "3"}, indent=1, ensure_ascii=False, default=str)[:6000])
+    for k, d, v, e in comp:
+        print(f"{k:70s} doc {d:8.3f}  calc {v:8.3f}  {e:+6.1f} %")
+
+
+if __name__ == "__main__":
+    main()
