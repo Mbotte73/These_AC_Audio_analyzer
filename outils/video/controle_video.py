@@ -102,9 +102,10 @@ def sources_reconstituees(nom, regle, D):
     regle = "v2" : fondu long partout ; "v3" : règle de la version 3 partout, alignement des paires lu dans le cache des
     images de la v3 (sous_vues_v3/photos_par_image.json : chaque fondu y garde son indicateur d'alignement)."""
     plan = lire(FIN / f"plan_{nom}.csv", ";")
-    P, arret = h30.paliers(plan, h30.N_ROUTE, D)
+    n = int(json.loads((FIN / f"plan_{nom}.json").read_text(encoding="utf-8"))["images_route"])
+    P, arret = h30.paliers(plan, n, D)
     if regle == "v2":
-        F = h30.fondus(P, h30.N_ROUTE, lambda i, j: True)
+        F = h30.fondus(P, n, lambda i, j: True)
     else:
         al = {}
         for k_, v_ in json.loads((FIN / f"sous_vues_{nom}" / "photos_par_image.json").read_text(encoding="utf-8")).items():
@@ -118,7 +119,7 @@ def sources_reconstituees(nom, regle, D):
             if c_ not in al:
                 inconnues.append(c_)
             return al.get(c_, False)
-        F = h30.fondus(P, h30.N_ROUTE, aligne)
+        F = h30.fondus(P, n, aligne)
         if inconnues:
             raise SystemExit(f"{nom} : alignement inconnu pour {len(inconnues)} paire(s)")
     return [dict(palier=i, suivant=j, alpha=a, longueur=P[i]["b"] - P[i]["a"] + 1, arret=bool(arret[k]), photo=P[i]["id"])
@@ -201,6 +202,9 @@ def main():
     # version 4 : c de la v2 jusqu'à la fin de la zone identique, raccord, puis c de l'autoroute
     c_v2 = loi.get("c_v2", loi["c"])
     t_c0 = ep(loi["fin_zone_identique_v2"]) if "fin_zone_identique_v2" in loi else -np.inf
+    hors_loi = [(ep(a), ep(b)) for a, b in loi.get("hors_loi", [])]              # version 5 : arrêt, raccords, zone du péage
+    if hors_loi:
+        t_c0 = np.inf                                                            # version 5 : c de la v2 partout ailleurs
     dos = FIN / f"controle_{h30.NOM}"
     dos.mkdir(exist_ok=True)
     lignes, ok_tout = [], True
@@ -220,7 +224,8 @@ def main():
         kf = num(r["facteur"])
         if tp0 <= tk <= tp1:
             k_ind, k_nat = k_peage, "péage"
-        elif tk <= t_fin_tr or tp0 - h30.T_TRANSITION_PEAGE < tk < tp1 + h30.T_TRANSITION_PEAGE or t_c0 <= tk <= t_c0 + h30.T_RACCORD_C:
+        elif (tk <= t_fin_tr or tp0 - h30.T_TRANSITION_PEAGE < tk < tp1 + h30.T_TRANSITION_PEAGE or t_c0 <= tk <= t_c0 + h30.T_RACCORD_C
+              or any(a <= tk <= b for a, b in hors_loi)):
             k_ind, k_nat = np.nan, "transition"
         else:
             k_ind, k_nat = (c_v2 if tk < t_c0 else loi["c"]) * max(V, h30.V_PLANCHER) ** h30.EXPOSANT, "loi"
@@ -344,6 +349,8 @@ def main():
       f"{kc.min():.2f} à {kc.max():.2f} ; facteurs affichés : {', '.join('× ' + str(x) for x in q['facteurs_affiches'])}.\n")
     if h30.NOM == "v4":
         o.extend(sections_v4(J, T, D=h30.donnees(), dos=dos, tp=(tp0, tp1)))
+    if h30.NOM == "v5":
+        o.extend(sections_v5(J, D=h30.donnees(), mp4=mp4))
     (FIN / "controle_video.md").write_text("\n".join(o) + "\n", encoding="utf-8")
     print("\n".join(o))
     print(json.dumps(dict(valeurs_egales=ok_tout, facteurs_ok=facteurs_ok, figure5_exacte=[float(x) for x in ex],
@@ -428,6 +435,162 @@ def sections_v4(J, T, D, dos, tp):
     w(f"Hors de la fenêtre du péage et de ses transitions, il reste en v4 : "
       f"{'aucune photo tenue ni passage sec' if not reste else str(len(reste)) + ' cas (voir la liste)'}, en dehors de l'arrêt avant départ.\n")
     print(json.dumps(dict(ville_identique=ok_v, premiere_image_differente=prem, reste_v4=len(reste)), ensure_ascii=False))
+    return o
+
+
+def detail_ecarts(L, plages):
+    """Résumé des images rendues différentes : (image, pixels différents, dont hors mini-carte, écart maximal, écart maximal
+    hors mini-carte, part des pixels hors mini-carte à plus de 10 niveaux, écart moyen hors mini-carte)."""
+    mx, mxh = max(x[3] for x in L), max(x[4] for x in L)
+    p10, moy = max(x[5] for x in L), max(x[6] for x in L)
+    grands = [x for x in L if x[4] > 10]
+    t = (f"  Sur ces images : écart maximal {mx} niveaux sur 255 (mini-carte comprise), {mxh} hors du cadre de la mini-carte ; "
+         f"écart moyen hors mini-carte {moy:.2f} niveau au plus ; part des pixels hors mini-carte à plus de 10 niveaux : "
+         f"{100 * p10:.3f} % au plus. Images dont l'écart hors mini-carte dépasse 10 niveaux : "
+         f"{plages([x[0] for x in grands]) if grands else 'aucune'}.")
+    return t
+
+
+def sections_v5(J, D, mp4):
+    """Ville contre v2 (décalage de 25 images), péage contre v4 (décalage de m images), au pixel près, sur les images
+    rendues avant encodage (recalculées ici pour la v2 et la v4 ; chaque recalcul est réencodé et doit redonner le MP4
+    d'origine octet pour octet) ; photos tenues et passages secs."""
+    import hashlib
+    import tempfile
+    o = []
+    w = o.append
+    pj5 = json.loads((FIN / "plan_v5.json").read_text(encoding="utf-8"))
+    loi = pj5["loi_de_temps"]
+    seg = loi["segments"]
+    d2, m = loi["decalage_v2_images"], loi["decalage_v4_images"]
+    L5 = lire(FIN / "loi_temps_v5.csv", ";")
+    t5 = np.array([num(r["t_huawei_epoch_s"]) for r in L5])
+    e5 = np.array([num(r["temps_ecran_s"]) for r in L5])
+    jour = datetime.fromtimestamp(t5[0]).date()
+    ep = lambda x: datetime.combine(jour, datetime.strptime(x.replace(",", "."), "%H:%M:%S.%f").time()).timestamp()  # noqa: E731
+    k_v = int(np.flatnonzero(t5 <= ep(seg["ville"]["fin"]))[-1])
+    k_a = int(np.flatnonzero(e5 > loi["arret_ecran_v5_s"])[0])                 # première image après l'arrêt
+    ville = list(range(k_a, k_v + 1))
+    z0, z1 = (ep(x) for x in loi["zone_peage"])
+    zone = [int(k) for k in np.flatnonzero((t5 >= z0) & (t5 <= z1))]
+    besoin = {"v2": {k + d2: k for k in ville}, "v4": {k + m: k for k in zone}}
+    stock = {"v2": {}, "v4": {}}
+    verif = {}
+    tmp = Path(tempfile.gettempdir())
+
+    def sha(p):
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+    for ver, fichier in (("v2", "hyperlapse_route_4-12_30s_v2.mp4"), ("v4", "hyperlapse_route_4-12_30s_v4.mp4")):
+        def cb(k, a, ver=ver):
+            if k in besoin[ver]:
+                stock[ver][k] = a.copy()
+        sortie = tmp / f"verif_rendu_{ver}.mp4"
+        h30.etape_rendu(version=ver, rappel=cb, ecrire=False, encoder_vers=sortie)
+        verif[ver] = sha(sortie) == sha(FIN / fichier)
+    res = {"v2": [], "v4": []}
+    MX0, MY0 = h30.W - 20 - 250 - 8, 20 - 8                                       # cadre de la mini-carte
+
+    def cb5(k, a):
+        for ver, mp in (("v2", d2), ("v4", m)):
+            if k + mp in stock[ver] and besoin[ver][k + mp] == k:
+                b = stock[ver][k + mp]
+                dl = np.abs(a.astype(np.int16) - b.astype(np.int16)).max(2)
+                if dl.any():
+                    hc = np.ones(dl.shape, bool)
+                    hc[MY0:MY0 + 190 + 16, MX0:MX0 + 250 + 16] = False               # hors du cadre de la mini-carte
+                    res[ver].append((k, int((dl > 0).sum()), int((dl[hc] > 0).sum()), int(dl.max()), int(dl[hc].max()),
+                                     float((dl[hc] > 10).mean()), float(dl[hc].mean())))
+    sortie5 = tmp / "verif_rendu_v5.mp4"
+    h30.etape_rendu(version="v5", rappel=cb5, ecrire=False, encoder_vers=sortie5)
+    verif["v5"] = sha(sortie5) == sha(mp4)
+    # images brutes (avant couleurs et incrustations) et textes affichés
+    def brute(ver, k):
+        return np.asarray(Image.open(FIN / f"brutes_{ver}" / f"{k:04d}.png"))
+    from PIL import Image
+    br = {"v2": [k for k in ville if not np.array_equal(brute("v5", k), brute("v2", k + d2))],
+          "v4": [k for k in zone if not np.array_equal(brute("v5", k), brute("v4", k + m))]}
+    cols = ("heure_affichee", "facteur_affiche", "vitesse_affichee", "bruit_affiche", "vibrations_affichees", "repere_freinage")
+    Jv = {"v2": lire(FIN / "incrustations_v2.csv", ";"), "v4": lire(FIN / "incrustations_v4.csv", ";")}
+    tx = {"v2": [k for k in ville if any(J[k][c] != Jv["v2"][k + d2][c] for c in cols)],
+          "v4": [k for k in zone if any(J[k][c] != Jv["v4"][k + m][c] for c in cols)]}
+    so = {v_: lire(FIN / f"sources_images_{v_}.csv", ";") for v_ in ("v4", "v5")}
+    src_v4 = [k for k in zone if (so["v5"][k]["photo"], so["v5"][k]["photo_suivante"], so["v5"][k]["alpha"])
+              != (so["v4"][k + m]["photo"], so["v4"][k + m]["photo_suivante"], so["v4"][k + m]["alpha"])]
+    plan5, plan2 = lire(FIN / "plan_v5.csv", ";"), lire(FIN / "plan_v2.csv", ";")
+    src_v2 = [k for k in ville if any(plan5[3 * k + j]["photo_id"] != plan2[3 * (k + d2) + j]["photo_id"] for j in range(3))]
+
+    def plages(ks):
+        if not ks:
+            return "aucune"
+        out, a = [], ks[0]
+        for x, y in zip(ks, ks[1:] + [None]):
+            if y != x + 1:
+                out.append(f"{a}" if a == x else f"{a} à {x}")
+                a = y
+        return ", ".join(out)
+    w("## 5. Ville identique à la v2, péage identique à la v4\n")
+    w(f"Images rendues avant encodage, comparées pixel par pixel. Celles de la v2 et de la v4 sont recalculées ici ; réencodées, elles "
+      f"redonnent le MP4 d'origine octet pour octet : v2 **{'oui' if verif['v2'] else 'NON'}**, v4 **{'oui' if verif['v4'] else 'NON'}** ; "
+      f"celles de la v5, réencodées, redonnent le MP4 v5 : **{'oui' if verif['v5'] else 'NON'}**. Décalages : image k de la v5 = image "
+      f"k + {d2} de la v2 après l'arrêt ; image k de la v5 = image k + {m} de la v4 dans la zone du péage.\n")
+    nd2 = [x[0] for x in res["v2"]]
+    w(f"**Ville** (images {k_a} à {k_v} de la v5, {len(ville)} images ; images {k_a + d2} à {k_v + d2} de la v2) :\n")
+    w(f"- mêmes photos par sous-vue : {'oui' if not src_v2 else 'NON : ' + plages(src_v2)} ; images brutes (avant couleurs) identiques : "
+      f"{'oui' if not br['v2'] else 'NON : ' + plages(br['v2'])} ; textes affichés identiques : {'oui' if not tx['v2'] else 'NON : ' + plages(tx['v2'])} ;")
+    w(f"- images rendues identiques au pixel près : {len(ville) - len(nd2)} sur {len(ville)} ; différentes : {plages(nd2)}.")
+    if res["v2"]:
+        w(detail_ecarts(res["v2"], plages))
+    w("")
+    nd4 = [x[0] for x in res["v4"]]
+    w(f"**Péage** (zone {loi['zone_peage'][0].replace(',', '.')} → {loi['zone_peage'][1].replace(',', '.')} : images {zone[0]} à {zone[-1]} de la v5, "
+      f"{zone[0] + m} à {zone[-1] + m} de la v4) :\n")
+    w(f"- mêmes sources (photo, photo suivante, poids du fondu) : {'oui' if not src_v4 else 'NON : ' + plages(src_v4)} ; images brutes "
+      f"identiques : {'oui' if not br['v4'] else 'NON : ' + plages(br['v4'])} ; textes affichés identiques : {'oui' if not tx['v4'] else 'NON : ' + plages(tx['v4'])} ;")
+    w(f"- images rendues identiques au pixel près : {len(zone) - len(nd4)} sur {len(zone)} ; différentes : {plages(nd4)}.")
+    if res["v4"]:
+        w(detail_ecarts(res["v4"], plages))
+    w("")
+    # 6. photos tenues et passages secs
+    w("## 6. Photos tenues plus de 6 images et passages secs\n")
+    w("Mêmes définitions qu'en v4 : photo tenue = plus de 6 images pures (sans fondu) sur la même photo ; passage sec = deux images "
+      "pures successives sur deux photos différentes, l'une des deux tenue 2 images ou plus. « Péage » : fenêtre du péage ou ses "
+      "transitions (11:21:32.3 → 11:23:04.3).\n")
+    tz0, tz1 = ep(seg["peage_transitions"]["debut"]), ep(seg["peage_transitions"]["fin"])
+    tp0_, tp1_ = ep(seg["peage"]["debut"]), ep(seg["peage"]["fin"])
+    resu = {}
+    for nom in ("v2", "v3", "v4", "v5"):
+        if nom in ("v4", "v5"):
+            S = [dict(palier=int(r["palier"]), suivant=None if r["palier_suivant"] == "" else int(r["palier_suivant"]),
+                      alpha=float(r["alpha"]), longueur=int(r["longueur_palier"]), arret=r["arret"] == "1", photo=r["photo"])
+                 for r in so[nom]]
+        else:
+            S = sources_reconstituees(nom, nom, D)
+        tt = np.array([num(r["t_huawei_epoch_s"]) for r in lire(FIN / f"loi_temps_{nom}.csv", ";")])
+        zn = (tt >= tz0) & (tt <= tz1)
+        tenues, coupes = maintiens_coupes(S, zn)
+        fen = [c for c in coupes if tp0_ <= tt[c["image"]] <= tp1_ and tp0_ <= tt[c["image"] - 1]]
+        resu[nom] = (tenues, coupes)
+        hors = [c for c in coupes if not c["zone"]]
+        w(f"**{nom}** : {len(tenues)} photo(s) tenue(s) plus de 6 images ; {len(coupes)} passage(s) sec(s) : {len(hors)} hors du péage, "
+          f"{len(fen)} dans la fenêtre, {len(coupes) - len(hors) - len(fen)} dans les transitions.\n")
+        for x in tenues:
+            w(f"- tenue : images {x['de']} à {x['a']} ({x['n']} images, {x['n'] / 25:.2f} s)"
+              + (f" — arrêt avant départ ({x['n'] - x['hors_arret']} images pendant l'arrêt, {x['hors_arret']} après)" if x["arret"] else "")
+              + (" — péage" if x["zone"] else ""))
+        if coupes:
+            w(f"- passages secs (image d'arrivée) : {', '.join(str(c['image']) + (' (péage)' if c['zone'] else '') for c in coupes)}")
+        w("")
+    c4 = {c["image"] for c in resu["v4"][1] if c["zone"]}
+    c5 = {c["image"] for c in resu["v5"][1] if c["zone"]}
+    w(f"Passages secs du péage de la v5 = ceux de la v4 décalés de {m} images : **{'oui' if c5 == {x - m for x in c4} else 'NON'}** "
+      f"({len(c5)} en v5, {len(c4)} en v4).\n")
+    t5n, c5n = resu["v5"]
+    reste = [x for x in t5n if not x["zone"] and (not x["arret"] or x["hors_arret"] > 0)] + [c for c in c5n if not c["zone"]]
+    w(f"Hors de la fenêtre du péage et de ses transitions, il reste en v5 : "
+      f"{'aucune photo tenue ni passage sec' if not reste else str(len(reste)) + ' cas (voir la liste)'}, en dehors de l'arrêt avant départ.\n")
+    print(json.dumps(dict(verif=verif, ville_diff=nd2, peage_diff=nd4, brutes_diff=br, textes_diff=tx, sources_v4=src_v4,
+                          sources_v2=src_v2, reste_v5=len(reste)), ensure_ascii=False))
     return o
 
 

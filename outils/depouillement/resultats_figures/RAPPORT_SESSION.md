@@ -442,3 +442,67 @@ Commit sur `outils/depouillement`, poussé. Versions 1 à 3 conservées, non mod
   - Pour les supprimer, il suffit de limiter cette règle à la fenêtre elle-même.
 - **L'autoroute défile plus vite** (× 107.7 à 130 km/h) : c'est le prix des 4 s du péage, à ville et durée totale constantes.
 - **Écart avec la v3** : le recadrage des 360° de la v3 reste dans le code, désactivé (`RECADRER_360 = False`).
+
+### Retouche : version 5 (21/12, nuit)
+
+Demande de Marlon :
+- garder les 10 passages secs des transitions du péage ;
+- vidéo de moins de 40 s ;
+- arrêt avant départ réduit à 0.50 s ;
+- ville et autoroute de la v2 ;
+- péage de la v4.
+
+Commit sur `outils/depouillement`, poussé. Versions 1 à 4 conservées, non modifiées.
+
+**Ce qui a été fait**
+
+La loi `loi_v5` reprend les temps écran de la v2 et de la v4 :
+- **Arrêt** : 0.50 s à × 128, même photo.
+- **Ville et autoroute jusqu'à 11:21:00.2** : v2 avancée de 1.00 s, soit 25 images : l'image k de la v5 est l'image k + 25 de la v2.
+- **Zone du péage** (11:21:32.3 → 11:23:04.3) : v4 décalée de 2 images.
+- **Raccords** : avant la zone, 32.1 s réelles, durée ajustée pour un décalage entier d'images ; après la zone, 20 s.
+- **Facteur à 130 km/h : × 81.8**, celui de la v2.
+
+| Segment | v5 | v4 | v2 |
+| --- | --- | --- | --- |
+| Arrêt avant départ | **0.50 s** | 1.50 s | 1.50 s |
+| Ville | **7.72 s** | 7.72 s | 7.72 s |
+| Autoroute (épisode de freinage exclu) | **16.93 s** | 14.09 s | 16.68 s |
+| Épisode de freinage (dont fenêtre du péage) | **4.69 s (4.00 s)** | 4.69 s (4.00 s) | 2.10 s (1.96 s) |
+| Route | **29.84 s** (746 images) | 28.00 s | 28.00 s |
+| Total avec le carton | **31.84 s** | 30 s | 30 s |
+
+L'autoroute dure 0.25 s de plus qu'en v2 : les transitions du péage, reprises de la v4, en occupent une partie.
+
+**Vidéo**
+- **MP4** : `analyse/2026-12-04/video_finale/hyperlapse_route_4-12_31.8s_v5.mp4`, 34 742 614 octets.
+- **Commande unique** de bout en bout : 16 min 34 s.
+- **Relance** (`--sans-figures`, 11 min 07 s) : même MP4, mêmes `incrustations_v5.csv`, `plan_v5.csv`, `loi_temps_v5.csv` et `sources_images_v5.csv`, octet pour octet.
+- **Copie** : `C:\Users\marlo\Desktop\hyperlapse_route_4-12_31.8s_v5.mp4`, même SHA-256, copiée à 22:43 à la demande de Marlon, pour l'envoyer.
+
+**Contrôle** (`controle_video.md`)
+
+- **6 images** (ville n° 67, 11:11:30 n° 161, autoroute n° 566, entrée du ralenti n° 426, creux de vitesse n° 470, fin n° 745) :
+  - affiché = recalculé : heure, facteur, vitesse, bruit et vibrations ;
+  - dans la tolérance ; pic de vibrations sur le creux de vitesse ;
+  - figure 5 retrouvée à l'arrondi près.
+- **Images rendues avant encodage.** Celles de la v2, de la v4 et de la v5 sont recalculées ; chacune, réencodée, redonne son MP4 d'origine octet pour octet.
+- **Ville** (images 13 à 204 de la v5 = 38 à 229 de la v2) :
+  - mêmes photos, mêmes images avant couleurs, mêmes textes ;
+  - identiques au pixel près à partir de l'image 74 ;
+  - images 13 à 73 : 14 niveaux sur 255 au plus, 3.08 niveaux en moyenne au plus. La référence de couleurs (±75 images) de la v2 contenait 25 images d'arrêt de plus.
+- **Péage** (images 409 à 543 de la v5 = 411 à 545 de la v4) :
+  - mêmes sources, mêmes textes, mêmes images avant couleurs sauf la 543 (bord de la zone) ;
+  - mêmes 48 passages secs, décalés de 2 images ;
+  - images rendues : 1.67 niveau d'écart moyen au plus hors mini-carte, différence invisible à l'œil. La référence de couleurs contient des images d'autoroute hors de la zone, qui ne sont pas les mêmes en v4 et en v5. Le tracé de la mini-carte diffère sur quelques pixels.
+- **Photos tenues et passages secs.**
+  - Une seule photo tenue plus de 6 images : l'arrêt, images 0 à 12 (13 images, 0.52 s).
+  - 48 passages secs, tous dans la zone du péage (37 dans la fenêtre, 11 dans les transitions). Aucun hors du péage.
+
+**Ce qui a échoué ou reste à noter**
+
+- **Premier essai : 360° du départ différentes de la v2.** Le cap de la vue est celui de la ligne centrale de la suite d'images, choisie par `round()`, qui arrondit les demis au pair. Avec un décalage impair de 25 images, la v5 prenait parfois la ligne voisine.
+  Corrigé (`DECALAGE_PARITE`) puis tout a été régénéré.
+  Avec ce code, une régénération de la v4 ne redonnerait plus exactement la v4. La v4 reste reproductible depuis le commit `a3bb538`.
+- **Arrêt : 13 images tenues, et non 12.** 0.50 s à l'écran donnent 13 images tenues, comme 1.50 s en donnaient 38 en v2. La dernière image de l'arrêt tombe sur la fin de l'arrêt.
+- **Copies de v2, v3 et v4 absentes du Bureau.** À 22:43, les cinq copies y étaient avec les bons hashes. À 23:15, il n'y avait plus que v1 et v5. Mes commandes n'ont fait que copier et lire, sans rien déplacer ni supprimer. Les originaux dans `video_finale/` sont intacts (hashes vérifiés).

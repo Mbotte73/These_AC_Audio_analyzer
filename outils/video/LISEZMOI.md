@@ -1,10 +1,45 @@
 # Hyperlapse « vue de la route » du trajet du 4/12/2026
 
-Code de la vidéo de 30 s (version 4 : `hyperlapse_route_4-12_30s_v4.mp4`) du trajet de l'ambulance du 4/12/2026 : photos de rue libres de Panoramax le long de la trace GPS,
+Code de l'hyperlapse (version 5 : `hyperlapse_route_4-12_31.8s_v5.mp4`, 31.84 s) du trajet de l'ambulance du 4/12/2026 : photos de rue libres de Panoramax le long de la trace GPS,
 avec l'heure, la vitesse, le bruit dans la cellule et les vibrations mesurés pendant le trajet.
 
 Ce dossier ne contient que du code et la liste des crédits. Les mesures (`Data/`), la trace GPS, les photos, les caches et la
 vidéo restent hors du dépôt, dans `analyse/` (positions GPS et photos de tiers).
+
+## Version 5 (21/12) : arrêt raccourci, autoroute de la v2, péage de la v4, 31.84 s
+
+Vidéo : `hyperlapse_route_4-12_31.8s_v5.mp4` (746 images de route + 50 de carton), sorties `*_v5*`. Les versions 1 à 4 restent en place, non modifiées.
+
+Retour sur la v4 : on garde le péage, y compris les 10 passages secs des transitions. La vidéo peut maintenant durer jusqu'à 40 s, strictement moins.
+
+La loi de la v5 (`loi_v5`) est construite sur les temps écran de la v2 et de la v4, qui sont repris tels quels :
+- **Arrêt avant départ** (64.0 s réelles) : **0.50 s** à l'écran au lieu de 1.50 s, facteur constant × 128, même photo.
+  - 13 images tenues (0 à 12, 0.52 s), comme les 38 images (1.52 s) de la v2 pour 1.50 s : la dernière image de l'arrêt tombe sur l'instant de fin de l'arrêt.
+- **Ville et autoroute jusqu'à 11:21:00.2** : loi de la v2 (c = 0.05522), avancée de 1.00 s exactement, soit 25 images.
+  - L'image k de la v5 est l'image k + 25 de la v2 : mêmes instants, mêmes photos, mêmes fondus.
+  - Le cap des vues 360° est choisi avec l'arrondi de la v2 (`DECALAGE_PARITE`).
+- **Zone du péage** (fenêtre 11:21:52.3 → 11:22:44.3 à × 13, et ses transitions de 20 s : 11:21:32.3 → 11:23:04.3) : temps écran de la v4, décalé de 2 images.
+  - L'image k de la v5 est l'image k + 2 de la v4 : mêmes instants, mêmes photos, mêmes fondus, mêmes passages secs.
+- **Raccord avant la zone** (11:21:00.2 → 11:21:32.3, 32.1 s réelles, 0.35 s à l'écran) : log c passe de la loi v2 à celle de la v4 (c = 0.07264). Sa durée est ajustée pour que le décalage avec la v4 tombe sur un nombre entier d'images.
+- **Raccord après la zone** (20 s réelles, 0.21 s à l'écran) : retour à la loi v2, qui s'applique ensuite jusqu'à la fin.
+
+| Segment | v5 | v4 | v2 |
+| --- | --- | --- | --- |
+| Arrêt avant départ | **0.50 s** | 1.50 s | 1.50 s |
+| Ville (11:09:10.2 → 11:12:20.3) | **7.72 s** | 7.72 s | 7.72 s |
+| Autoroute (épisode de freinage exclu) | **16.93 s** | 14.09 s | 16.68 s |
+| Épisode de freinage (11:21:48.2 → 11:22:50.3) | **4.69 s** | 4.69 s | 2.10 s |
+| dont fenêtre du péage | 4.00 s | 4.00 s | 1.96 s |
+| Route | **29.84 s** (746 images) | 28.00 s | 28.00 s |
+| Total avec le carton | **31.84 s** | 30 s | 30 s |
+
+**Facteur à 130 km/h : × 81.8**, loi de la v2.
+
+L'autoroute dure 0.25 s de plus qu'en v2 : les parties des transitions du péage hors de l'épisode de freinage (11:21:32 → 11:21:48 et 11:22:50 → 11:23:04) sont ralenties comme en v4, et les raccords n'en rendent qu'une partie.
+
+**Contrôle** (`controle_video.py`, § 5 et 6) : les images rendues avant encodage de la v2, de la v4 et de la v5 sont recalculées.
+- Chaque recalcul, réencodé, redonne son MP4 d'origine octet pour octet.
+- La v5 est ensuite comparée pixel par pixel à la v2 (ville) et à la v4 (zone du péage), avec les décalages ci-dessus.
 
 ## Version 4 (21/12) : v2 partout, sauf le ralenti au péage de la v3
 
@@ -183,7 +218,7 @@ Polices : Segoe UI (Windows).
 | Fichier | Rôle |
 | --- | --- |
 | `regenerer_video.py` | Commande unique |
-| `hyperlapse_30s.py` | Plan (loi de temps), images, fondus, recadrage des 360°, stabilisation, rendu, carton, crédits ; sorties `*_v4*` |
+| `hyperlapse_30s.py` | Plan (loi de temps), images, fondus, recadrage des 360°, stabilisation, rendu, carton, crédits ; sorties `*_v5*` |
 | `controle_video.py` | Contrôle des valeurs affichées et de la loi de temps (`controle_video.md`) |
 | `hyperlapse.py`, `hyperlapse_plates.py` | Fonctions communes : vues 360°, masques, alignement, stabilisation, couleurs |
 | `video_route.py`, `couverture_panoramax.py`, `couverture_complete.py` | Vidéo test et couverture Panoramax : fonctions de base et requêtes |

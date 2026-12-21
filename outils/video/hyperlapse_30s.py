@@ -72,12 +72,16 @@ import hyperlapse_plates as hp  # noqa: E402
 import couverture_panoramax as cp  # noqa: E402
 
 ICI = chemins.FINALE               # dossier de travail et caches (hors dépôt)
-hl.PLAN = "plan_v4.csv"
-NOM = "v4"                         # suffixe des sorties de cette version (versions 1 « final », 2 et 3 non modifiées)
-MP4 = "hyperlapse_route_4-12_30s_v4.mp4"
+hl.PLAN = "plan_v5.csv"
+NOM = "v5"                         # suffixe des sorties de cette version (versions 1 « final », 2, 3 et 4 non modifiées)
+MP4 = "hyperlapse_route_4-12_v5.mp4"                # remplacé par le nom avec la durée (étape plan, plan_v5.json)
 vr, vg = hl.vr, hl.vg
+_PJ = ICI / f"plan_{NOM}.json"                  # version 5 : nombre d'images de route et nom du MP4 fixés par l'étape plan
 W, H, FPS, NSOUS = hl.W, hl.H, hl.FPS, hl.NSOUS
-N_ROUTE, N_CARTON = 700, 50                     # 28 s de route + 2 s de carton = 30 s
+N_ROUTE, N_CARTON = 700, 50                     # versions 1 à 4 : 28 s de route + 2 s de carton = 30 s
+if _PJ.exists():
+    _d = json.loads(_PJ.read_text(encoding="utf-8"))
+    N_ROUTE, MP4 = int(_d.get("images_route", N_ROUTE)), _d.get("fichier_mp4", MP4)
 V_ARRET = 2.0                                   # km/h
 RPLATE, RMAX, ANGLE, SURCOUT = 20.0, 50.0, 20.0, 4.0
 COUT_AUTRE, PEN_SEQ, W_CAP, COUT_ERIC = 60.0, 800.0, 40.0, 150.0
@@ -95,6 +99,9 @@ DUREE_PEAGE_ECRAN = 4.0                         # s à l'écran pour la fenêtre
 T_TRANSITION_PEAGE = 20.0                       # s de temps réel de part et d'autre de la fenêtre du péage
 FONDU_COURT = 3                                 # images de fondu entre deux photos non alignées
 MARGE_CABLE = 16                                # px : écart minimal entre le recadrage 360° et la zone effacée
+DUREE_ROUTE_V2_V4 = 28.0                        # s de route des versions 2 à 4 (cible de la bissection de c)
+DECALAGE_PARITE = 25                            # version 5 : image k = image k + 25 de la v2 (voir paliers)
+DUREE_ARRET_ECRAN_V5 = 0.5                      # s à l'écran pour l'arrêt avant départ (version 5)
 MARGE_IDENTIQUE = 100                           # images (version 4) : loi et photos de la v2 jusqu'à 100 images après la ville
 T_RACCORD_C = 20.0                              # s de temps réel (version 4) : passage de c_v2 à c_autoroute
 RECADRER_360 = False                            # version 3 : vues 360° recadrées ; version 4 : cadrage de la v2
@@ -216,7 +223,7 @@ def loi_de_temps(D, variante="v4"):
         lo, hi = 1e-4, 10.0
         for _ in range(100):
             c = math.sqrt(lo * hi)
-            if ecran(fk(c))[-1] > N_ROUTE / FPS:
+            if ecran(fk(c))[-1] > DUREE_ROUTE_V2_V4:
                 lo = c
             else:
                 hi = c
@@ -258,9 +265,75 @@ def loi_de_temps(D, variante="v4"):
         k = facteurs4(c)
         tau = ecran(k)
     return dict(tg=tg, v=v, k=k, tau=tau, c=c, c_v2=c2, k_arret=ka, v_interpolees=v_interp, peage=(tp0, tp1), k_peage=kp,
+                i_peage=(i_p0, i_p1), k2=k2, tau2=tau2,
                 creux_peage=float(tg[i_cr]), t_ville=t_ville, t_c0=t_c0, variante=variante,
                 t_de_tau=lambda q: np.interp(q, tau, tg), k_de_t=lambda t: np.interp(t, tg, k),
                 tau_de_t=lambda t: np.interp(t, tg, tau), v_de_t=lambda t: np.interp(t, tg, v))
+
+
+def loi_v5(D):
+    """Loi de la version 5, construite sur les temps écran τ des versions 2 et 4 (mêmes nombres là où elles sont reprises) :
+    - arrêt avant départ : τ_v2 × DUREE_ARRET_ECRAN_V5 / DUREE_ARRET_ECRAN (facteur constant 3 fois celui de la v2) ;
+    - de la fin de l'arrêt au raccord avant le péage : τ = τ_v2 − (DUREE_ARRET_ECRAN − DUREE_ARRET_ECRAN_V5), soit 1.00 s
+      exactement, donc 25 images : l'image k de la v5 est l'image k + 25 de la v2 ;
+    - zone du péage (fenêtre et transitions de T_TRANSITION_PEAGE s, indices de grille de la v4) : τ = τ_v4 − m / FPS,
+      m entier : l'image k de la v5 est l'image k + m de la v4 ;
+    - raccord avant la zone : log c passe de c_v2 à c_autoroute de la v4 (smoothstep) sur R s, R ajusté (bissection, R >= 20 s)
+      pour que le décalage avec la v4 tombe sur un nombre entier d'images ;
+    - raccord après la zone : log c revient de c_autoroute à c_v2 sur T_RACCORD_C s ; ensuite, loi de la v2.
+    La durée de route est celle qui en résulte, arrondie à l'image."""
+    L2, L4 = loi_de_temps(D, "v2"), loi_de_temps(D, "v4")
+    tg, v = L2["tg"], L2["v"]
+    tau2, k2, tau4, k4 = L2["tau"], L2["k"], L4["tau"], L4["k"]
+    ta0, ta1 = D["t_arret"]
+    n_tr = int(round(T_TRANSITION_PEAGE / DT_LOI))
+    iz0, iz1 = L4["i_peage"][0] - n_tr, L4["i_peage"][1] + n_tr
+    lr = math.log(L4["c"] / L2["c"])
+    sm = lambda z: z * z * (3 - 2 * z)  # noqa: E731
+    arret = tg <= ta1
+    d_arret = DUREE_ARRET_ECRAN - DUREE_ARRET_ECRAN_V5
+    i1 = int(np.flatnonzero(arret)[-1]) + 1                  # premier point après l'arrêt
+
+    def avant_zone(R):
+        """τ_v5 et k_v5 de la fin de l'arrêt à iz0 (inclus) pour un raccord de R s finissant en iz0."""
+        s_ = sm(np.clip((tg[i1:iz0 + 1] - (tg[iz0] - R)) / R, 0, 1))
+        kk = k2[i1:iz0 + 1] * np.exp(s_ * lr)
+        d = np.r_[0, np.cumsum(((1 / kk[1:] + 1 / kk[:-1]) - (1 / k2[i1 + 1:iz0 + 1] + 1 / k2[i1:iz0])) / 2 * DT_LOI)]
+        return tau2[i1:iz0 + 1] - d_arret + d, kk
+
+    f = lambda R: avant_zone(R)[0][-1] - tau4[iz0]  # noqa: E731
+    cible = math.floor(f(20.0) * FPS) / FPS                  # décalage entier d'images le plus proche, atteignable
+    lo, hi = 20.0, 200.0
+    assert f(hi) < cible <= f(lo)
+    for _ in range(100):
+        mi = (lo + hi) / 2
+        if f(mi) > cible:
+            lo = mi
+        else:
+            hi = mi
+    R = (lo + hi) / 2
+    m = int(round(-cible * FPS))
+    t5a, k5a = avant_zone(R)
+    tau5 = np.empty_like(tau2)
+    k5 = np.empty_like(k2)
+    tau5[:i1] = tau2[:i1] * (DUREE_ARRET_ECRAN_V5 / DUREE_ARRET_ECRAN)
+    k5[:i1] = k2[:i1] * (DUREE_ARRET_ECRAN / DUREE_ARRET_ECRAN_V5)
+    tau5[i1:iz0 + 1], k5[i1:iz0 + 1] = t5a, k5a
+    tau5[iz0:iz1 + 1] = tau4[iz0:iz1 + 1] - m / FPS          # zone du péage : τ de la v4 décalé de m images
+    k5[iz0:iz1 + 1] = k4[iz0:iz1 + 1]
+    s_ = sm(np.clip(1 - (tg[iz1:] - tg[iz1]) / T_RACCORD_C, 0, 1))
+    k5[iz1:] = k2[iz1:] * np.exp(s_ * lr)
+    f_ = 1 / k5[iz1:]
+    tau5[iz1:] = tau5[iz1] + np.r_[0, np.cumsum((f_[1:] + f_[:-1]) / 2 * DT_LOI)]
+    t_r0 = float(tg[iz0] - R)
+    return dict(tg=tg, v=v, k=k5, tau=tau5, c=L2["c"], c_v2=L2["c"], c_autoroute_v4=L4["c"], k_arret=float(k5[0]),
+                v_interpolees=L2["v_interpolees"], peage=L4["peage"], k_peage=L4["k_peage"], creux_peage=L4["creux_peage"],
+                t_ville=L2["t_ville"], t_c0=t_r0, variante="v5", decalage_v2_images=int(round(d_arret * FPS)),
+                decalage_v4_images=m, raccord_avant_s=R, raccord_avant=(t_r0, float(tg[iz0])),
+                zone_peage=(float(tg[iz0]), float(tg[iz1])), raccord_apres=(float(tg[iz1]), float(tg[iz1] + T_RACCORD_C)),
+                L2=L2, L4=L4,
+                t_de_tau=lambda q: np.interp(q, tau5, tg), k_de_t=lambda t: np.interp(t, tg, k5),
+                tau_de_t=lambda t: np.interp(t, tg, tau5), v_de_t=lambda t: np.interp(t, tg, v))
 
 
 def segments_loi(D, LT):
@@ -509,20 +582,46 @@ def selection(D, th, forced=None):
                 ids=ids, secours=secours, VIDE=VIDE)
 
 
+def grille(n):
+    """Temps écran des sous-vues de n images : 25 i/s, 3 sous-vues par image."""
+    return ((np.arange(n)[:, None] + (np.arange(NSOUS)[None, :] + 0.5) / NSOUS) / FPS).ravel()
+
+
 def etape_plan():
+    global N_ROUTE, MP4
     D = donnees()
-    LT = loi_de_temps(D)
-    # instants des sous-vues : temps écran régulier (25 i/s, 3 sous-vues par image), temps réel par la loi
-    tau_q = ((np.arange(N_ROUTE)[:, None] + (np.arange(NSOUS)[None, :] + 0.5) / NSOUS) / FPS).ravel()
+    LT = loi_v5(D)
+    N_ROUTE = int(round(LT["tau"][-1] * FPS))
+    MP4 = f"hyperlapse_route_4-12_{(N_ROUTE + N_CARTON) / FPS:.1f}s_v5.mp4"
+    tau_q = grille(N_ROUTE)
     th = LT["t_de_tau"](tau_q)
-    # version 4 : plan de la v2 recalculé (même loi, même code), ses photos imposées jusqu'à t_c0 (mêmes instants)
-    LT2 = loi_de_temps(D, "v2")
-    th2 = LT2["t_de_tau"](tau_q)
-    pref = np.flatnonzero(th2 < LT["t_c0"])
-    pref = pref[pref == np.arange(len(pref))]
-    assert np.array_equal(th[pref], th2[pref]), "instants de la zone identique différents de la v2"
+    # plans des versions 2 et 4 recalculés (mêmes lois, même code) : leurs instants et leurs photos sont repris là où la
+    # v5 reprend leur temps écran (v2 décalée de 25 images après l'arrêt ; v4 décalée de m images dans la zone du péage)
+    L2, L4 = LT["L2"], LT["L4"]
+    th2, th4 = L2["t_de_tau"](grille(700)), L4["t_de_tau"](grille(700))
     ids2 = selection(D, th2)["ids"]
-    forced = {int(i): ids2[i] for i in pref}
+    pref = np.flatnonzero(th2 < L4["t_c0"])
+    pref = pref[pref == np.arange(len(pref))]
+    assert np.array_equal(th4[pref], th2[pref])
+    ids4 = selection(D, th4, {int(i): ids2[i] for i in pref})["ids"]
+    d2, d4 = NSOUS * LT["decalage_v2_images"], NSOUS * LT["decalage_v4_images"]
+    r0, (z0, z1) = LT["raccord_avant"][0], LT["zone_peage"]
+    forced, ecarts, groupes = {}, {"v2": 0.0, "v4": 0.0}, Counter()
+    for s_ in range(len(th)):
+        if tau_q[s_] <= DUREE_ARRET_ECRAN_V5 and 0 <= s_ + d2 < len(th2):      # arrêt : photo de l'arrêt de la v2
+            forced[s_] = ids2[s_ + d2]
+            groupes["arret"] += 1
+        elif th[s_] < r0 and 0 <= s_ + d2 < len(th2):                          # v2 décalée de 25 images
+            ecarts["v2"] = max(ecarts["v2"], abs(th[s_] - th2[s_ + d2]))
+            th[s_] = th2[s_ + d2]
+            forced[s_] = ids2[s_ + d2]
+            groupes["v2"] += 1
+        elif z0 <= th[s_] <= z1 and 0 <= s_ + d4 < len(th4):                  # zone du péage : v4 décalée de m images
+            ecarts["v4"] = max(ecarts["v4"], abs(th[s_] - th4[s_ + d4]))
+            th[s_] = th4[s_ + d4]
+            forced[s_] = ids4[s_ + d4]
+            groupes["v4"] += 1
+    assert max(ecarts.values()) < 1e-6, ecarts                                  # mêmes instants, aux arrondis près
     S = selection(D, th, forced)
     sq, xq, yq, capq, P, px, py, az = (S[k] for k in ("sq", "xq", "yq", "capq", "P", "px", "py", "az"))
     e360, e23, eric_evitable, ids, secours, VIDE = (S[k] for k in ("e360", "e23", "eric_evitable", "ids", "secours", "VIDE"))
@@ -570,6 +669,7 @@ def etape_plan():
     # loi par image (instant central = sous-vue centrale) : sans position
     tc = th[1::NSOUS]
     kc = LT["k_de_t"](tc)
+    kc[tau_q[1::NSOUS] <= DUREE_ARRET_ECRAN_V5] = LT["k_arret"]          # images de l'arrêt : facteur de l'arrêt
     with open(ICI / f"loi_temps_{NOM}.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, delimiter=";")
         w.writerow(["image", "temps_ecran_s", "t_huawei_epoch_s", "heure_huawei", "vitesse_10s_kmh", "facteur", "facteur_affiche"])
@@ -580,15 +680,21 @@ def etape_plan():
     c = LT["c"]
     loi = dict(formule=f"k(t) = c · max(v10(t), {V_PLANCHER:g} km/h)^{EXPOSANT:g}", c=c, k_arret=LT["k_arret"],
                c_v2=LT["c_v2"], fin_ville=vr.hms(LT["t_ville"], True), fin_zone_identique_v2=vr.hms(LT["t_c0"], True),
-               raccord_c=f"log c passe de c_v2 à c sur {T_RACCORD_C:g} s de temps réel à partir de la fin de la zone identique",
+               c_autoroute_v4=LT["c_autoroute_v4"], arret_ecran_v5_s=DUREE_ARRET_ECRAN_V5,
+               decalage_v2_images=LT["decalage_v2_images"], decalage_v4_images=LT["decalage_v4_images"],
+               raccord_avant=[vr.hms(x, True) for x in LT["raccord_avant"]], raccord_avant_s=LT["raccord_avant_s"],
+               zone_peage=[vr.hms(x, True) for x in LT["zone_peage"]], raccord_apres=[vr.hms(x, True) for x in LT["raccord_apres"]],
+               hors_loi=[[vr.hms(D["t_arret"][0], True), vr.hms(D["t_arret"][1] + T_TRANSITION, True)],
+                         [vr.hms(LT["raccord_avant"][0], True), vr.hms(LT["raccord_apres"][1], True)]],
+               sous_vues_reprises=dict(groupes), ecart_max_instants_s=ecarts,
                sous_vues_imposees_v2=len(forced), images_imposees_v2=len(forced) // NSOUS,
-               arret_ecran_s=DUREE_ARRET_ECRAN, transition_reel_s=T_TRANSITION, route_ecran_s=float(LT["tau"][-1]),
+               arret_ecran_s=DUREE_ARRET_ECRAN_V5, transition_reel_s=T_TRANSITION, route_ecran_s=float(LT["tau"][-1]),
                facteur_a=dict((f"{x}_kmh", round(c * max(x, V_PLANCHER) ** EXPOSANT, 2)) for x in (25, 30, 50, 90, 110, 130)),
                facteur_min=float(LT["k"].min()), facteur_max=float(LT["k"].max()),
                facteur_images=dict(min=float(kc.min()), max=float(kc.max()), mediane=float(np.median(kc))),
                pas_reel_images_s=dict(min=float(np.diff(tc).min()), max=float(np.diff(tc).max())),
                v10_interpolees=LT["v_interpolees"], segments=seg)
-    res = dict(images_route=N_ROUTE, images_carton=N_CARTON, duree_s=(N_ROUTE + N_CARTON) / FPS, sous_vues=len(L),
+    res = dict(images_route=N_ROUTE, images_carton=N_CARTON, fichier_mp4=MP4, duree_s=(N_ROUTE + N_CARTON) / FPS, sous_vues=len(L),
                loi_de_temps=loi, facteur_moyen=(D["h1"] - D["h0"]) / (N_ROUTE / FPS),
                debut_huawei=vr.hms(D["h0"], True), fin_huawei=vr.hms(D["h1"], True),
                arret=D["arret"], debut_trace=D["debut"], sous_vues_sans_photo_avant_comblement=vides_avant,
@@ -718,7 +824,7 @@ def base_plate(u, cad):
 
 PLUME = 40.0                                    # px : le masque de validité passe de 0 à 1 sur 40 px depuis le bord
 EPS_SECOURS = 0.01                              # poids de l'image de secours (bords répétés) là où aucune couche n'est valide
-VERSION_IMAGES = "v4"                           # entre dans la clé du cache des images
+VERSION_IMAGES = "v5b"                          # entre dans la clé du cache des images
 
 
 def deformer(im, M):
@@ -769,7 +875,9 @@ def paliers(plan, n, D):
     for p in P:
         st = [k for k in range(p["a"], p["b"] + 1) if arret[k]]
         p["lo"], p["hi"] = (p["a"], max(st)) if st else ((p["a"] + p["b"]) / 2,) * 2
-        p["ligne"] = c[int(round((p["a"] + p["b"]) / 2))]
+        # ligne centrale (cap des vues 360°) : arrondi au pair comme dans la version de référence, dont les indices d'image
+        # sont décalés de DECALAGE_PARITE (version 5 : 25 images de plus en v2) ; round() de Python arrondit les demis au pair
+        p["ligne"] = c[int(round((p["a"] + p["b"]) / 2 + DECALAGE_PARITE)) - DECALAGE_PARITE]
     return P, arret
 
 
@@ -1169,14 +1277,28 @@ def carte_trajet(D, h0, h1):
     return t, x, y
 
 
-def etape_rendu(n_images=None, nom=None, apercus=(0, 100, 200, 350, 500, 699)):
+def encodeur(sortie):
+    """ffmpeg (libx264, CRF 18, preset slow) qui lit des images RVB 24 bits sur son entrée standard."""
     import imageio_ffmpeg
+    return subprocess.Popen([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                             "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "slow", "-crf", "18",
+                             "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", str(sortie)], stdin=subprocess.PIPE)
+
+
+def etape_rendu(n_images=None, nom=None, apercus=(0, 100, 200, 350, 500, 699), version=None, rappel=None, ecrire=True,
+                encoder_vers=None):
+    """Rendu (harmonisation des couleurs, incrustations, carton) et encodage. version : sorties d'une autre version à
+    rendre (fichiers plan_<version>, loi_temps_<version>, brutes_<version>) ; rappel(k, image) reçoit chaque image avant
+    encodage (contrôle) ; ecrire=False : ni MP4, ni journal, ni aperçus, ni fichier de qualité ; encoder_vers : avec
+    ecrire=False, MP4 de vérification écrit à ce chemin (même encodage)."""
     D = donnees()
-    pj = json.loads((ICI / f"plan_{NOM}.json").read_text(encoding="utf-8"))
-    plan = hl.lire_csv(ICI / hl.PLAN)
-    n = n_images or N_ROUTE
-    complet = n >= N_ROUTE
-    LTc = hl.lire_csv(ICI / f"loi_temps_{NOM}.csv")             # loi de temps par image (étape plan)
+    ver = version or NOM
+    pj = json.loads((ICI / f"plan_{ver}.json").read_text(encoding="utf-8"))
+    plan = hl.lire_csv(ICI / f"plan_{ver}.csv")
+    n_tot = int(pj["images_route"])
+    n = n_images or n_tot
+    complet = n >= n_tot
+    LTc = hl.lire_csv(ICI / f"loi_temps_{ver}.csv")             # loi de temps par image (étape plan)
     tc = np.array([float(r["t_huawei_epoch_s"]) for r in LTc])
     kc = np.array([float(r["facteur"]) for r in LTc])
     TR = D["TR"]
@@ -1186,7 +1308,7 @@ def etape_rendu(n_images=None, nom=None, apercus=(0, 100, 200, 350, 500, 699)):
     tm, xm_, ym_ = carte_trajet(D, D["h0"], D["h1"])
     xq, yq = np.interp(tc, tm, xm_), np.interp(tc, tm, ym_)
     x_fr, y_fr = float(np.interp(t_fr, tm, xm_)), float(np.interp(t_fr, tm, ym_))
-    bru = [np.asarray(Image.open(ICI / f"brutes_{NOM}" / f"{k:04d}.png").convert("RGB")) for k in range(n)]
+    bru = [np.asarray(Image.open(ICI / f"brutes_{ver}" / f"{k:04d}.png").convert("RGB")) for k in range(n)]
     vide = np.array([not plan[k * NSOUS + 1]["photo_id"] for k in range(n)])
     sl = [hl.stats_lab(b) for b in bru]
     hL = np.stack([s_[0] for s_ in sl])
@@ -1197,10 +1319,15 @@ def etape_rendu(n_images=None, nom=None, apercus=(0, 100, 200, 350, 500, 699)):
     lum_av, lum_ap = [], []
     fT, fB, fM = ImageFont.truetype(hl.FONTB, 30), ImageFont.truetype(hl.FONTB, 34), ImageFont.truetype(hl.FONTB, 24)
     fS, fXS = ImageFont.truetype(hl.FONT, 16), ImageFont.truetype(hl.FONT, 14)
-    sortie = ICI / (nom or (MP4 if complet else MP4.replace(".mp4", f"_{n}images.mp4")))
-    proc = subprocess.Popen([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-                             "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "slow", "-crf", "18",
-                             "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", str(sortie)], stdin=subprocess.PIPE)
+    mp4 = pj.get("fichier_mp4", MP4)
+    sortie = ICI / (nom or (mp4 if complet else mp4.replace(".mp4", f"_{n}images.mp4")))
+    proc = encodeur(sortie) if ecrire else (encodeur(encoder_vers) if encoder_vers else None)
+
+    def emettre(k_, arr):
+        if rappel is not None:
+            rappel(k_, arr)
+        if proc is not None:
+            proc.stdin.write(arr.tobytes())
     MX, MY, MW, MH = W - 20 - 250, 20, 250, 190
     ech = min((MW - 30) / np.ptp(xm_), (MH - 40) / np.ptp(ym_))
     cxm, cym = (xm_.min() + xm_.max()) / 2, (ym_.min() + ym_.max()) / 2
@@ -1286,19 +1413,27 @@ def etape_rendu(n_images=None, nom=None, apercus=(0, 100, 200, 350, 500, 699)):
         dr.text((MX + 8 + e_km, MY + MH - 15), "5 km", font=fXS, fill=(230, 232, 236))
         dr.ellipse((MX + MW - 104, MY + MH - 14, MX + MW - 96, MY + MH - 6), fill=ORANGE + (255,))
         dr.text((MX + MW - 90, MY + MH - 10), "freinage", font=fXS, fill=(230, 232, 236), anchor="lm")
-        proc.stdin.write(im.tobytes())
+        im_a = np.asarray(im)
+        emettre(k, im_a)
         journal.append(dict(image=k, t_huawei_epoch_s=f"{tc[k]:.3f}", heure_affichee=t_heure, facteur=f"{kc[k]:.3f}",
                             facteur_affiche=t_f, vitesse_affichee=t_v, bruit_affiche=t_l,
                             vibrations_affichees=t_a, vitesse_kmh=f"{v10[k]:.4f}", LAeq_dBA=f"{L:.4f}", a_v_ms2=f"{A:.5f}",
-                            repere_freinage=int(repere), sans_photo=int(vide[k])))
-        if k in apercus:
+                            repere_freinage=int(repere), sans_photo=int(vide[k]),
+                            empreinte_sha256=__import__("hashlib").sha256(im_a.tobytes()).hexdigest()[:16]))
+        if k in apercus and ecrire:
             im.save(ICI / f"apercu_{NOM}_{k:03d}.png")
-    fin = carton(derniere, plan[:N_ROUTE * NSOUS])
-    Image.fromarray(fin).save(ICI / f"carton_fin_{NOM}.png")
+    fin = carton(derniere, plan[:n_tot * NSOUS])
+    if ecrire:
+        Image.fromarray(fin).save(ICI / f"carton_fin_{NOM}.png")
     if complet:
         for j in range(N_CARTON):
             al = min(1.0, (j + 1) / 8)                       # fondu de 8 images vers le carton
-            proc.stdin.write((al * fin + (1 - al) * derniere).astype(np.uint8).tobytes())
+            emettre(n + j, (al * fin + (1 - al) * derniere).astype(np.uint8))
+    if not ecrire:
+        if proc is not None:
+            proc.stdin.close()
+            proc.wait()
+        return journal
     proc.stdin.close()
     proc.wait()
     with open(ICI / f"incrustations_{NOM}.csv", "w", newline="", encoding="utf-8") as f:

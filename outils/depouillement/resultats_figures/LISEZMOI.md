@@ -1,6 +1,6 @@
 # Données des figures de thèse (`analyse/figures_these/`)
 
-Produit le 21/12/2026 21:36 par `outils/depouillement/figures_these.py` (une commande, depuis la racine du dépôt) :
+Produit le 21/12/2026 22:31 par `outils/depouillement/figures_these.py` (une commande, depuis la racine du dépôt) :
 
 ```
 analyse/.venv/Scripts/python.exe outils/depouillement/figures_these.py
