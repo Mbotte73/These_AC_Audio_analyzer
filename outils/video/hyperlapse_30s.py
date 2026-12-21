@@ -1,0 +1,883 @@
+# -*- coding: utf-8 -*-
+"""Hyperlapse de 30 s du trajet du 4/12 : photos plates, facteur de temps constant.
+
+Différences avec hyperlapse_plates.py (dont les fichiers ne sont pas modifiés) :
+  - plage : début de l'arrêt (vitesse GPS < 2 km/h sans interruption jusqu'au départ, premières
+    positions GPS comprises, même imprécises, sauts retirés), fin : voir « Version finale » ; pendant l'arrêt, position figée à la médiane des positions de l'arrêt ;
+  - 30 s à 25 i/s = 700 images de route + 50 images de carton de fin (sources) ; facteur constant ;
+  - photos plates jusqu'à 50 m de la position cible (surcoût de 4 m par mètre au-delà de 20 m),
+    à <= 20° du cap de route ; trou : photo plate voisine jusqu'à 100 m (250 m après le début de
+    la trace gardée) ; ni 360° ni « trucbidule », SAUF au début (arrêt et virage de sortie), où
+    aucune autre photo plate n'existe : « trucbidule » pendant l'arrêt, puis vue avant des 360°
+    Grand Lyon (choix de l'utilisateur, 21/12) ;
+  - Eric S 2023 : surcoût de 150 m par sous-vue là où une autre photo plate convient ;
+  - cadre fixe par séquence (CADRES, CADRE_ERIC) : horizon vers le milieu, capot, tableau de
+    bord, rétroviseurs et forme sombre d'Eric S retirés ;
+  - programmation dynamique : pénalité de changement de séquence 800 m, coût de 40 m par degré
+    d'écart entre la variation d'azimut des photos et la variation du cap de route ;
+  - affichage : heure, facteur réel, vitesse, bruit, vibrations, mini-carte ; plus de frise ni de
+    bandeau de sources (carton de fin de 2 s).
+Version finale (21/12) :
+  - plage : du début de l'arrêt avant départ (11:08:06) à la fin du son (11:33:41, 123205.WAV) ;
+  - valeurs affichées lues dans analyse/figures_these/trajet_par_seconde_these.csv (figures_these.py :
+    même recalage que la figure 5) : vitesse GPS, bruit (LAeq des 4 micros, moyenne énergétique),
+    vibrations a_v, sur 10 s ; positions de la mini-carte ; repère du plus fort freinage ;
+  - sous-vue sans photo pendant le trajet : photo de la sous-vue voisine (3 sous-vues au plus) ;
+  - étape credits : video_finale/photos_utilisees.csv et outils/video/credits_photos.csv (sans position) ;
+  - sorties *_final* dans analyse/2026-12-04/video_finale/ (les essais précédents ne sont pas modifiés).
+Usage : python hyperlapse_30s.py [--etapes plan,images,brutes,rendu,credits] [--n-images 200]
+(la commande complète, figures comprises, est regenerer_video.py)
+"""
+import argparse
+import csv
+import json
+import math
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chemins  # noqa: E402
+import hyperlapse as hl  # noqa: E402
+import hyperlapse_plates as hp  # noqa: E402
+import couverture_panoramax as cp  # noqa: E402
+
+ICI = chemins.FINALE               # dossier de travail et caches (hors dépôt)
+hl.PLAN = "plan_final.csv"
+NOM = "final"                      # suffixe des sorties de cette version
+MP4 = "hyperlapse_route_4-12_30s.mp4"
+vr, vg = hl.vr, hl.vg
+W, H, FPS, NSOUS = hl.W, hl.H, hl.FPS, hl.NSOUS
+N_ROUTE, N_CARTON = 700, 50                     # 28 s de route + 2 s de carton = 30 s
+V_ARRET = 2.0                                   # km/h
+RPLATE, RMAX, ANGLE, SURCOUT = 20.0, 50.0, 20.0, 4.0
+COUT_AUTRE, PEN_SEQ, W_CAP, COUT_ERIC = 60.0, 800.0, 40.0, 150.0
+R_SECOURS = 100.0                               # trou : photos plates à <= 20° jusqu'à 100 m (photo voisine gardée)
+R_SECOURS_TRAJET = 250.0                        # trou après le début de la trace gardée : jusqu'à 250 m
+R_ROUTE, R_ROUTE_DEBUT, MARGE_DEBUT = 20.0, 50.0, 60.0
+RECADRAGE, LISSAGE = hp.RECADRAGE, hp.LISSAGE
+AUTEURS_EXCLUS = hp.AUTEURS_EXCLUS
+CADRE_ERIC = (0.5, 0.20, 0.80)                 # (centre x, y0, y1) en fractions ; largeur déduite pour du 16:9
+# cadre fixe par séquence (médiane de 12 photos examinée) : horizon ramené vers le milieu, capot,
+# tableau de bord et rétroviseur exclus ; même construction que pour Eric S 2023
+CADRES = {"8b64cb42": (0.50, 0.12, 0.72),        # Penegal 2025 : capot et tableau de bord sous 0,75
+          "9d037441": (0.55, 0.06, 0.94),        # Matthieu F4FNE 2024 (2048 x 914) : rétroviseur à gauche
+          "3b402c2a": (0.50, 0.45, 0.95),        # geraldchatagnon 2019 : horizon vers 0,72
+          "9bf1eecd": (0.50, 0.50, 1.00),        # geraldchatagnon 2018 : horizon vers 0,80
+          "71dd903c": (0.50, 0.51, 0.91),        # Lejun 2025 (grand-angle 2048 x 1792) : horizon 0,78, capot sous 0,92
+          "e13c7024": (0.50, 0.35, 0.95)}        # trucbidule 2024-01-04 (grand-angle, lieu de l'arrêt) : horizon 0,68
+CACHE30 = ICI / "cache_api_30s"
+FOND_VIDE = (38, 42, 48)
+UA = {"User-Agent": "depouillement-these/0.1 (hyperlapse)"}
+# début (arrêt et virage de sortie, avant la trace gardée) : aucune photo plate hors « trucbidule » ;
+# choix de l'utilisateur (21/12) : « trucbidule » recadré pendant l'arrêt, puis vue avant des 360° Grand Lyon
+LIC = {"CC-BY-SA-4.0": "CC BY-SA 4.0", "etalab-2.0": "Licence Ouverte 2.0 (Etalab)", "CC-BY-4.0": "CC BY 4.0"}
+
+
+hl.photos_route = lambda: hl.lire_csv(ICI / "photos_route_30s.csv")      # 360° du début : liste étendue
+_tuiles_info = hl.tuiles_info
+
+
+def tuiles_info():
+    info = _tuiles_info()
+    for f in CACHE30.glob("*.json"):
+        for ft in json.loads(f.read_text(encoding="utf-8")).get("features", []):
+            tpl = (ft.get("asset_templates") or {}).get("tiles", {}).get("href")
+            tms = ((ft["properties"].get("tiles:tile_matrix_sets") or {}).get("geovisio") or {}).get("tileMatrix")
+            if tpl and tms:
+                m = tms[0]
+                info[ft["id"]] = (tpl, int(m["matrixWidth"]), int(m["matrixHeight"]), int(m["tileWidth"]))
+    return info
+
+
+hl.tuiles_info = tuiles_info
+
+
+def est_eric23(p):
+    return ("Eric S" in p["auteur"] or "eric_s" in p["auteur"]) and p["date"].startswith("2023")
+
+
+def ecart(a):
+    return (np.asarray(a) + 180) % 360 - 180
+
+
+# ------------------------------------------------------------------ valeurs affichées (source unique)
+def lire_trajet():
+    """trajet_par_seconde_these.csv (figures_these.py) : une ligne par seconde, horloge Huawei."""
+    if not chemins.TRAJET.exists():
+        raise SystemExit(f"{chemins.TRAJET} manque : lancer outils/depouillement/figures_these.py (ou regenerer_video.py)")
+    with open(chemins.TRAJET, newline="", encoding="utf-8") as f:
+        R = list(csv.DictReader(f))
+    col = lambda k, typ=float: np.array([typ(r[k]) if r[k] != "" else np.nan for r in R])  # noqa: E731
+    return dict(t=col("t_huawei_epoch_s"), v=col("vitesse_GPS_kmh"), nv=col("n_points_GPS"), la=col("LAeq_4voies_1s_dBA"),
+                ns=col("n_secondes_son"), av=col("a_v_1s_ms2"), na=col("n_secondes_accel"), arret=col("arret_avant_depart"),
+                freinage=col("plus_fort_freinage"), lat=col("latitude"), lon=col("longitude"))
+
+
+def valeurs_10s(TR, tq, fen=10.0, n_min=5):
+    """Vitesse, LAeq et a_v sur les secondes du trajet dont le centre est dans [t - 5 s, t + 5 s[ (10 secondes).
+    Mêmes règles que la figure 5 : vitesse = moyenne des points GPS ; LAeq = moyenne énergétique des secondes de son
+    (chacune déjà moyenne énergétique des 4 voies) ; a_v = racine de la moyenne de a_v(1 s)² ; vide si moins de 5 s."""
+    out = np.full((len(tq), 3), np.nan)
+    nv, ns, na = (np.nan_to_num(TR[k]) for k in ("nv", "ns", "na"))
+    for i, x in enumerate(tq):
+        m = (TR["t"] >= x - fen / 2) & (TR["t"] < x + fen / 2)
+        if nv[m].sum() >= n_min:
+            out[i, 0] = np.nansum(nv[m] * TR["v"][m]) / nv[m].sum()
+        if ns[m].sum() >= n_min:
+            out[i, 1] = 10 * np.log10(np.nansum(ns[m] * 10 ** (TR["la"][m] / 10)) / ns[m].sum())
+        if na[m].sum() >= n_min:
+            out[i, 2] = np.sqrt(np.nansum(na[m] * TR["av"][m] ** 2) / na[m].sum())
+    return out
+
+
+# ------------------------------------------------------------------ trajectoire étendue
+def donnees():
+    g = vg.lire_gps(vr.GPS, 180.0)
+    thg = g["t0_sys"] + g["t"] + vr.D_HX
+    vg_kmh = g["v"] * 3.6
+    T = hl.lire_csv(hl.TEST / "trace_couverture.csv")
+    tk = g["t0_sys"] + np.array([float(t["t_xiaomi_s"]) for t in T]) + vr.D_HX
+    latk = np.array([float(t["lat"]) for t in T])
+    lonk = np.array([float(t["lon"]) for t in T])
+    # arrêt : dernier bloc continu de points à v < 2 km/h avant le début de la trace gardée
+    lent = np.nan_to_num(vg_kmh, nan=np.inf) < V_ARRET
+    i1 = int(np.flatnonzero(lent & (thg < tk[0]))[-1])
+    i0 = i1
+    while i0 > 0 and lent[i0 - 1]:
+        i0 -= 1
+    mlat, mlon = float(np.median(g["lat"][i0:i1 + 1])), float(np.median(g["lon"][i0:i1 + 1]))
+    deb = np.arange(i0, len(thg))
+    deb = deb[(thg[deb] < tk[0] - 0.5)]
+    sauts = deb[g["saut"][deb]]
+    deb = deb[~g["saut"][deb]]
+    lat_d, lon_d = g["lat"][deb].copy(), g["lon"][deb].copy()
+    lat_d[deb <= i1], lon_d[deb <= i1] = mlat, mlon
+    th = np.r_[thg[deb], tk]
+    lat, lon = np.r_[lat_d, latk], np.r_[lon_d, lonk]
+    lat0, lon0 = float(lat.mean()), float(lon.mean())
+    x, y = vr.xy(lat, lon, lat0, lon0)
+    s = np.r_[0, np.cumsum(np.hypot(np.diff(x), np.diff(y)))]
+    TR = lire_trajet()
+    h1 = float(TR["t"][np.nan_to_num(TR["ns"]) > 0].max() + 0.5)                     # fin du son (dernière seconde)
+    hacc = g["hacc"][i0:i1 + 1]
+    arret = dict(debut=vr.hms(thg[i0], True), fin=vr.hms(thg[i1], True), duree_s=float(thg[i1] - thg[i0]),
+                 points=int(i1 - i0 + 1), lat_mediane=mlat, lon_mediane=mlon,
+                 hacc_mediane_m=float(np.median(hacc)), hacc_max_m=float(hacc.max()),
+                 critere=f"vitesse GPS < {V_ARRET:g} km/h sans interruption jusqu'au départ")
+    debut = dict(points_ajoutes=int(len(deb)), sauts_retires=[vr.hms(thg[i], True) for i in sauts],
+                 de=vr.hms(thg[deb[0]], True), a=vr.hms(thg[deb[-1]], True),
+                 hacc_mediane_m=float(np.median(g["hacc"][deb])), hacc_max_m=float(g["hacc"][deb].max()),
+                 longueur_m=float(s[len(deb)]) if len(deb) < len(s) else float(s[-1]))
+    return dict(th=th, lat=lat, lon=lon, x=x, y=y, s=s, lat0=lat0, lon0=lon0, s_trace0=float(s[len(deb)]),
+                TR=TR, h0=float(thg[i0]), h1=float(h1),
+                t_arret=(float(thg[i0]), float(thg[i1])), arret=arret, debut=debut)
+
+
+# ------------------------------------------------------------------ photos le long de la trace étendue
+def get_json(url):
+    CACHE30.mkdir(exist_ok=True)
+    cle = CACHE30 / (urllib.parse.quote(url.split("?", 1)[1], safe="")[:180] + ".json")
+    if cle.exists():
+        return json.loads(cle.read_text(encoding="utf-8"))
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r:
+        d = json.load(r)
+    cle.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    time.sleep(1.2)
+    return d
+
+
+def photos(D):
+    f = ICI / "photos_route_30s.csv"
+    if f.exists():
+        return hl.lire_csv(f)
+    # nouvelles boîtes : tronçons de 250 m du début (arrêt -> début de la trace gardée + 100 m), marge 60 m
+    m = D["s"] <= D["s_trace0"] + 100
+    sd, latd, lond = D["s"][m], D["lat"][m], D["lon"][m]
+    dlat = MARGE_DEBUT / 111_000
+    dlon = MARGE_DEBUT / (111_000 * math.cos(math.radians(D["lat0"])))
+    n_req = 0
+    for a in np.arange(0, sd[-1] + 1, 250):
+        k = (sd >= a - 1) & (sd <= a + 251)
+        bb = f"{lond[k].min() - dlon:.6f},{latd[k].min() - dlat:.6f},{lond[k].max() + dlon:.6f},{latd[k].max() + dlat:.6f}"
+        d = get_json(f"{cp.API}?bbox={bb}&limit=10000")
+        assert len(d["features"]) < 10000
+        n_req += 1
+    feats = {}
+    for dossier in (hl.TEST / "cache_api", ICI / "cache_api", CACHE30):
+        for fj in sorted(dossier.glob("*.json")):
+            for ft in json.loads(fj.read_text(encoding="utf-8")).get("features", []):
+                feats[ft["id"]] = ft
+    P = [cp.proprietes(ft) for ft in feats.values()]
+    px, py = vr.xy(np.array([p["lat"] for p in P]), np.array([p["lon"] for p in P]), D["lat0"], D["lon0"])
+    # polyligne sans points répétés (arrêt figé)
+    garde = np.r_[True, np.hypot(np.diff(D["x"]), np.diff(D["y"])) > 0.01]
+    xs, ys, ss = D["x"][garde], D["y"][garde], D["s"][garde]
+    from scipy.spatial import cKDTree
+    pres = cKDTree(np.c_[xs, ys]).query(np.c_[px, py], distance_upper_bound=300)[0] < 300
+    idx = np.flatnonzero(pres)
+    d_, s_ = cp.dist_polyligne(px[idx], py[idx], xs, ys, ss)
+    out = []
+    for j, a, b in zip(idx, d_, s_):
+        lim = R_ROUTE_DEBUT if b <= D["s_trace0"] else R_ROUTE
+        if a < lim:
+            p = P[j]
+            p["dist_route_m"], p["abscisse_m"] = round(float(a), 2), round(float(b), 1)
+            out.append(p)
+    out.sort(key=lambda p: p["abscisse_m"])
+    cols = ["id", "collection", "lat", "lon", "dist_route_m", "abscisse_m", "date", "azimut", "fov", "est_360",
+            "instance", "instance_url", "licence", "licence_url", "auteur", "sd", "hd"]
+    with open(f, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, cols, delimiter=";")
+        w.writeheader()
+        for p in out:
+            w.writerow({c: p[c] for c in cols})
+    print(f"  requêtes du début (cache_api_30s) : {n_req} ; photos retenues : {len(out)}")
+    return hl.lire_csv(f)
+
+
+# ------------------------------------------------------------------ plan
+def etape_plan():
+    D = donnees()
+    pas = (D["h1"] - D["h0"]) / N_ROUTE
+    th = (D["h0"] + (np.arange(N_ROUTE)[:, None] + (np.arange(NSOUS)[None, :] + 0.5) / NSOUS) * pas).ravel()
+    sq = np.interp(th, D["th"], D["s"])
+    xq, yq = hl.pos_abscisse(D, sq)
+    capq = hl.cap_route(D, sq)
+    P = [p for p in photos(D) if p["azimut"] not in ("", "None")]
+    px, py = vr.xy(np.array([float(p["lat"]) for p in P]), np.array([float(p["lon"]) for p in P]), D["lat0"], D["lon0"])
+    ps = np.array([float(p["abscisse_m"]) for p in P])
+    az = np.array([float(p["azimut"]) for p in P])
+    pen = np.array([hp.est_penegal(p) for p in P])
+    e23 = np.array([est_eric23(p) for p in P])
+    e360 = np.array([p["est_360"] == "True" for p in P])
+    tb = np.array([p["auteur"] in AUTEURS_EXCLUS for p in P])
+    normale = ~e360 & ~tb
+    _, cidx = np.unique(np.array([p["collection"] for p in P]), return_inverse=True)
+    VIDE = len(P)                                         # candidat fictif « sans photo »
+    px, py, ps = np.r_[px, np.nan], np.r_[py, np.nan], np.r_[ps, np.nan]
+    az, pen, e23 = np.r_[az, np.nan], np.r_[pen, False], np.r_[e23, False]
+    e360, tb, normale = np.r_[e360, False], np.r_[tb, False], np.r_[normale, False]
+    az_tr = np.where(e360, np.nan, az)                   # 360° : vue avant au cap de route, sans écart d'azimut
+    cidx = np.r_[cidx, -1]
+    eric_evitable = np.zeros(len(th), bool)
+    cands, couts, secours = [], [], Counter()
+    for i in range(len(th)):
+        d = np.hypot(px - xq[i], py - yq[i])
+        da = np.abs(ecart(az - capq[i]))
+        ok = normale & (d < RMAX) & (da <= ANGLE)
+        eric_evitable[i] = (ok & ~e23).any()
+        c = np.flatnonzero(ok)
+        if len(c) == 0:
+            c = np.flatnonzero(normale & (d < R_SECOURS) & (da <= ANGLE))
+            secours["50_a_100m"] += len(c) > 0
+        if len(c) == 0 and sq[i] > D["s_trace0"]:
+            c = np.flatnonzero(normale & (d < R_SECOURS_TRAJET) & (da <= ANGLE))
+            secours["100_a_250m"] += len(c) > 0
+        if len(c) == 0 and sq[i] <= D["s_trace0"]:
+            c = np.flatnonzero(tb & ~e360 & (d < RMAX) & (da <= ANGLE))
+            secours["trucbidule_debut"] += len(c) > 0
+            if len(c):
+                cout = d[c] + COUT_AUTRE
+                o = np.argsort(cout)[:60]
+                cands.append(c[o])
+                couts.append(cout[o])
+                continue
+            c = np.flatnonzero(e360 & (d < RMAX))
+            secours["360_debut"] += len(c) > 0
+            if len(c):
+                cout = d[c] + COUT_AUTRE
+                o = np.argsort(cout)[:60]
+                cands.append(c[o])
+                couts.append(cout[o])
+                continue
+        if len(c) == 0:
+            cands.append(np.array([VIDE]))             # aucune photo plate utilisable : image neutre
+            couts.append(np.array([0.0]))
+            secours["sans_photo"] += 1
+            continue
+        # Eric S 2023 : surcoût de 150 m par sous-vue là où une autre photo plate convient (sinon recadré)
+        cout = d[c] + COUT_AUTRE * ~pen[c] + SURCOUT * np.maximum(d[c] - RPLATE, 0) + COUT_ERIC * (e23[c] & eric_evitable[i])
+        o = np.argsort(cout)[:60]
+        cands.append(c[o])
+        couts.append(cout[o])
+    BIG = 1e7
+    Dp, back = couts[0].copy(), []
+    for i in range(1, len(cands)):
+        a, b = cands[i - 1], cands[i]
+        dcap = ecart(capq[i] - capq[i - 1])
+        exc = np.nan_to_num(np.abs(ecart(az_tr[b][None, :] - az_tr[a][:, None] - dcap)), nan=0.0)
+        with np.errstate(invalid="ignore"):
+            recul = (ps[b][None, :] < ps[a][:, None])
+        tot = (Dp[:, None] + PEN_SEQ * (cidx[a][:, None] != cidx[b][None, :]) + W_CAP * exc + BIG * recul)
+        k = np.argmin(tot, 0)
+        back.append(k)
+        Dp = tot[k, np.arange(len(b))] + couts[i]
+    j = int(np.argmin(Dp))
+    ch = [0] * len(cands)
+    ch[-1] = j
+    for i in range(len(cands) - 1, 0, -1):
+        j = int(back[i - 1][j])
+        ch[i - 1] = j
+    ids = [int(cands[i][ch[i]]) for i in range(len(cands))]
+    L = []
+    for i, j in enumerate(ids):
+        if j == VIDE:
+            L.append(dict(sous_vue=i, image=i // NSOUS, heure_huawei=vr.hms(th[i], True), t_h=f"{th[i]:.3f}",
+                          abscisse_m=f"{sq[i]:.1f}", cap_route_deg=f"{capq[i]:.2f}", photo_id="", collection="aucune",
+                          auteur="", date="", licence="", instance="", est_360="", azimut="", dist_m="", ecart_cap_deg="",
+                          eric_s_2023=0, eric_evitable=0, abscisse_photo_m="", sd=""))
+            continue
+        p = P[j]
+        L.append(dict(sous_vue=i, image=i // NSOUS, heure_huawei=vr.hms(th[i], True), t_h=f"{th[i]:.3f}",
+                      abscisse_m=f"{sq[i]:.1f}", cap_route_deg=f"{capq[i]:.2f}", photo_id=p["id"], collection=p["collection"],
+                      auteur=p["auteur"], date=p["date"], licence=p["licence"], instance=p["instance"], est_360=p["est_360"],
+                      azimut=p["azimut"], dist_m=f"{math.hypot(px[j] - xq[i], py[j] - yq[i]):.1f}",
+                      ecart_cap_deg="" if e360[j] else f"{abs(ecart(az[j] - capq[i])):.1f}", eric_s_2023=int(e23[j]),
+                      eric_evitable=int(eric_evitable[i]),
+                      abscisse_photo_m=p["abscisse_m"], sd=p["sd"]))
+    # sous-vue sans photo pendant le trajet (après le début de la trace gardée) : photo de la sous-vue suivante
+    # (sinon précédente) la plus proche, à 3 sous-vues au plus ; l'avancée reste monotone (version finale, 21/12)
+    voisines = []
+    for i, r in enumerate(L):
+        r["photo_voisine"] = 0
+    for i, r in enumerate(L):
+        if r["photo_id"] or sq[i] <= D["s_trace0"]:
+            continue
+        for dj in (1, 2, 3, -1, -2, -3):
+            j = i + dj
+            if 0 <= j < len(L) and L[j]["photo_id"] and not L[j]["photo_voisine"]:
+                q = dict(L[j])
+                pj_ = ids[j]
+                q.update(sous_vue=i, image=i // NSOUS, heure_huawei=vr.hms(th[i], True), t_h=f"{th[i]:.3f}", abscisse_m=f"{sq[i]:.1f}",
+                         cap_route_deg=f"{capq[i]:.2f}", dist_m=f"{math.hypot(px[pj_] - xq[i], py[pj_] - yq[i]):.1f}",
+                         ecart_cap_deg="" if e360[pj_] else f"{abs(ecart(az[pj_] - capq[i])):.1f}", photo_voisine=1)
+                L[i] = q
+                voisines.append(dict(sous_vue=i, heure=vr.hms(th[i], True), de_la_sous_vue=j, dist_m=q["dist_m"]))
+                break
+    with open(ICI / hl.PLAN, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, list(L[0]), delimiter=";")
+        w.writeheader()
+        w.writerows(L)
+    res = dict(images_route=N_ROUTE, images_carton=N_CARTON, duree_s=(N_ROUTE + N_CARTON) / FPS, sous_vues=len(L),
+               pas_reel_s=pas, facteur=pas * FPS, debut_huawei=vr.hms(D["h0"], True), fin_huawei=vr.hms(D["h1"], True),
+               arret=D["arret"], debut_trace=D["debut"],
+               images_pendant_arret=int(np.sum((th[1::NSOUS] >= D["t_arret"][0]) & (th[1::NSOUS] <= D["t_arret"][1]))),
+               photos_pendant_arret=sorted(set(L[i]["photo_id"] for i in range(len(L)) if D["t_arret"][0] <= th[i] <= D["t_arret"][1])),
+               secours=dict(secours), sous_vues_photo_voisine=voisines, freinage=None,
+               parametres=dict(RPLATE=RPLATE, RMAX=RMAX, ANGLE=ANGLE, SURCOUT_m_par_m=SURCOUT, COUT_AUTRE=COUT_AUTRE,
+                               PEN_SEQ=PEN_SEQ, W_CAP_m_par_deg=W_CAP, COUT_ERIC=COUT_ERIC, R_SECOURS=R_SECOURS,
+                               R_SECOURS_TRAJET=R_SECOURS_TRAJET, LISSAGE_CAP_M=hl.LISSAGE_CAP_M,
+                               R_ROUTE=R_ROUTE, R_ROUTE_DEBUT=R_ROUTE_DEBUT, CADRE_ERIC=CADRE_ERIC, CADRES=CADRES),
+               auteurs_exclus=AUTEURS_EXCLUS)
+    res.update(mesures_plan(L, N_ROUTE))
+    (ICI / f"plan_{NOM}.json").write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(json.dumps({k: v for k, v in res.items() if k not in ("photos_pendant_arret",)}, ensure_ascii=False, indent=1))
+
+
+def mesures_plan(L, n):
+    """Mesures de qualité du plan sur les n premières images (sous-vue centrale de chaque image)."""
+    Lt = L[:n * NSOUS]
+    c_tout = [Lt[k * NSOUS + 1] for k in range(n)]
+    vides = [r for r in c_tout if not r["photo_id"]]
+    L = [r for r in Lt if r["photo_id"]]
+    # variations entre images successives qui ont toutes deux une photo
+    paires = [(a, b) for a, b in zip(c_tout[:-1], c_tout[1:]) if a["photo_id"] and b["photo_id"]]
+    c = [r for r in c_tout if r["photo_id"]]
+    azv = lambda r: float(r["cap_route_deg"] if r["est_360"] == "True" else r["azimut"])  # noqa: E731  (360° : vue au cap)
+    az0 = np.array([azv(a) for a, _ in paires])
+    az1 = np.array([azv(b) for _, b in paires])
+    dph = np.abs(ecart(az1 - az0))
+    dcr = ecart(np.array([float(b["cap_route_deg"]) - float(a["cap_route_deg"]) for a, b in paires]))
+    drt = np.abs(dcr)
+    exc = np.abs(ecart(az1 - az0 - dcr))
+    hv = drt <= 8.0                                       # hors virage : le cap de route varie de 8° au plus
+    dist = np.array([float(r["dist_m"]) for r in L])
+    pc = lambda x, q: float(np.percentile(x, q)) if len(x) else None  # noqa: E731
+    return dict(
+        images_sans_photo=len(vides),
+        images_sans_photo_heures=[vides[0]["heure_huawei"], vides[-1]["heure_huawei"]] if vides else None,
+        changements_sequence_images=int(sum(a["collection"] != b["collection"] for a, b in zip(c[:-1], c[1:]))),
+        changements_sequence_sous_vues=int(sum(a["collection"] != b["collection"] for a, b in zip(L[:-1], L[1:]))),
+        variation_cap_photos_deg=dict(max=float(dph.max()), p95=pc(dph, 95), mediane=float(np.median(dph)),
+                                      images_sup_8=int((dph > 8).sum())),
+        variation_cap_photos_hors_virage_deg=dict(max=float(dph[hv].max()), p95=pc(dph[hv], 95),
+                                                  images_sup_8=int((dph[hv] > 8).sum()), transitions=int(hv.sum())),
+        variation_cap_route_deg=dict(max=float(drt.max()), p95=pc(drt, 95)),
+        ecart_variation_photos_route_deg=dict(max=float(exc.max()), p95=pc(exc, 95)),
+        dist_photo_position_m=dict(mediane=float(np.median(dist)), p95=pc(dist, 95), max=float(dist.max()),
+                                   part_sup_20m=float(np.mean(dist > 20))),
+        ecart_cap_photo_route_deg=dict(mediane=float(np.median([float(r["ecart_cap_deg"]) for r in L if r["ecart_cap_deg"]])),
+                                       max=float(np.max([float(r["ecart_cap_deg"]) for r in L if r["ecart_cap_deg"]]))),
+        images_360=int(sum(r["est_360"] == "True" for r in c)),
+        images_trucbidule=int(sum(r["auteur"] in AUTEURS_EXCLUS for r in c)),
+        part_360=float(np.mean([r["est_360"] == "True" for r in L])),
+        part_eric_s_2023_sous_vues=float(np.mean([str(r["eric_s_2023"]) == "1" for r in L])),
+        eric_s_2023_sous_vues_avec_autre_photo_possible=int(sum(str(r["eric_s_2023"]) == "1" and str(r["eric_evitable"]) == "1" for r in L)),
+        sous_vues_au_dela_de_50m=int(sum(float(r["dist_m"]) >= RMAX for r in L)),
+        part_penegal_sous_vues=float(np.mean([hp.est_penegal(r) for r in L])),
+        avancee_monotone=all(float(b["abscisse_photo_m"]) >= float(a["abscisse_photo_m"]) for a, b in zip(L[:-1], L[1:])),
+        photos_distinctes=len(set(r["photo_id"] for r in L)),
+        sequences=dict(Counter(f"{r['auteur']} {r['date']} {r['licence']} ({r['collection'][:8]})" for r in L)),
+        licences=dict(Counter(r["licence"] for r in L)),
+    )
+
+
+# ------------------------------------------------------------------ images
+def etape_images(n_images=None):
+    plan = hl.lire_csv(ICI / hl.PLAN)
+    if n_images:
+        plan = [r for r in plan if int(r["image"]) < n_images]
+    (ICI / "images_plates").mkdir(exist_ok=True)
+    taches = [(r["sd"], ICI / "images_plates" / f"{r['photo_id']}.jpg") for r in {r["photo_id"]: r for r in plan if r["photo_id"] and r["est_360"] != "True"}.values()]
+    taches = [t for t in taches if not t[1].exists()]
+    print(f"  {len(taches)} photos plates à télécharger")
+    with ThreadPoolExecutor(4) as ex:
+        list(ex.map(lambda t: hl.telecharger(*t), taches))
+    if any(r["est_360"] == "True" for r in plan):
+        masques_nouveaux(plan)
+        hl.etape_images(n_images)
+    tot = sum(f.stat().st_size for d in ("images", "images_plates", "masques/sd") for f in (ICI / d).rglob("*.jpg") if (ICI / d).exists())
+    print(f"  cache images (tout video_finale) : {tot / 1e9:.2f} Go")
+
+
+def masques_nouveaux(plan):
+    """Masques des séquences 360° du plan qui n'en ont pas encore (masques existants non recalculés)."""
+    cols = sorted({r["collection"] for r in plan if r["est_360"] == "True"})
+    nouv = [c for c in cols if not (ICI / "masques" / f"{c}.png").exists()]
+    print(f"  séquences 360° : {len(cols)}, masques à calculer : {len(nouv)}")
+    if not nouv:
+        return
+    tmp = f"plan_{NOM}_masques.csv"
+    lignes = [r for r in plan if r["collection"] in nouv]
+    with open(ICI / tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, list(lignes[0]), delimiter=";")
+        w.writeheader()
+        w.writerows(lignes)
+    fj = ICI / "masques" / "masques.json"
+    avant = json.loads(fj.read_text(encoding="utf-8")) if fj.exists() else {}
+    ancien, hl.PLAN = hl.PLAN, tmp
+    try:
+        hl.etape_masques()
+    finally:
+        hl.PLAN = ancien
+    nouveau = json.loads(fj.read_text(encoding="utf-8"))
+    (ICI / "masques" / f"masques_{NOM}.json").write_text(json.dumps(nouveau, ensure_ascii=False, indent=1), encoding="utf-8")
+    fj.write_text(json.dumps({**avant, **nouveau}, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def cadre(r):
+    return CADRE_ERIC if str(r["eric_s_2023"]) == "1" else CADRES.get(r["collection"][:8])
+
+
+def base_plate(u, cad):
+    """Photo plate en 1280 x 720 sans reprojection : cadre fixe de la séquence, sinon recadrage central 16:9."""
+    im = cv2.cvtColor(cv2.imread(str(ICI / "images_plates" / f"{u}.jpg")), cv2.COLOR_BGR2RGB)
+    if cad:
+        h, w = im.shape[:2]
+        cx, y0, y1 = cad
+        lw = (y1 - y0) * h * W / H
+        x0 = int(round(min(max(cx * w - lw / 2, 0), w - lw)))
+        im = im[round(y0 * h):round(y1 * h), x0:x0 + int(round(lw))]
+        return cv2.resize(im, (W, H), interpolation=cv2.INTER_AREA if im.shape[1] >= W else cv2.INTER_CUBIC)
+    s = max(W / im.shape[1], H / im.shape[0])
+    im = cv2.resize(im, (round(im.shape[1] * s), round(im.shape[0] * s)), interpolation=cv2.INTER_AREA)
+    y0, x0 = (im.shape[0] - H) // 2, (im.shape[1] - W) // 2
+    return im[y0:y0 + H, x0:x0 + W]
+
+
+def etape_brutes(n_images=None):
+    plan = hl.lire_csv(ICI / hl.PLAN)
+    n = n_images or N_ROUTE
+    meta = None
+    if any(r["est_360"] == "True" for r in plan[:n * NSOUS]):
+        plan, meta = hl.plan_avec_colonnes()
+    (ICI / f"brutes_{NOM}").mkdir(exist_ok=True)
+    (ICI / f"sous_vues_{NOM}").mkdir(exist_ok=True)
+    stats = dict(images_flou_1=0, images_flou_2=0, images_flou_3=0, alignements_rejetes=0, images_eric_recadrees=0,
+                 images_cadre_fixe=0, images_360=0)
+    imgs, seq_c = [], []
+    fnb = ICI / f"sous_vues_{NOM}" / "photos_par_image.json"
+    nbs = json.loads(fnb.read_text(encoding="utf-8")) if fnb.exists() else {}
+    for k in range(n):
+        sv = plan[k * NSOUS:(k + 1) * NSOUS]
+        c = sv[1]
+        seq_c.append(c["collection"])
+        stats["images_eric_recadrees"] += c["eric_s_2023"] == "1"
+        stats["images_cadre_fixe"] += bool(c["photo_id"]) and cadre(c) is not None
+        f = ICI / f"sous_vues_{NOM}" / f"{k:04d}.png"
+        if not c["photo_id"]:                            # sans photo : fond neutre (texte ajouté au rendu)
+            imgs.append(np.full((H, W, 3), FOND_VIDE, np.uint8))
+            stats["images_sans_photo"] = stats.get("images_sans_photo", 0) + 1
+            continue
+        cle = f"{k}:{'/'.join(x['photo_id'] for x in sv)}"
+        if f.exists() and cle in nbs:
+            imgs.append(np.asarray(Image.open(f).convert("RGB")))
+            stats[f"images_flou_{nbs[cle][0]}"] += 1
+            stats["images_360"] += c["est_360"] == "True"
+            stats["alignements_rejetes"] += nbs[cle][1]
+            continue
+        rej0 = stats["alignements_rejetes"]
+        if c["est_360"] == "True":                      # vue avant (hyperlapse.vue) de la sous-vue centrale seule :
+            im = np.clip(hl.vue(c, meta), 0, 255).astype(np.uint8)   # la moyenne de 360° non alignées dédouble l'image
+            stats["images_360"] += 1
+            nbs[cle] = (1, 0)
+            stats["images_flou_1"] += 1
+            Image.fromarray(im).save(f)
+            imgs.append(im)
+            continue
+        ref = base_plate(c["photo_id"], cadre(c))
+        acc, nb = ref.astype(np.float32), 1
+        kref = hp.points(ref)
+        autres = {x["photo_id"]: x for x in (sv[0], sv[2])
+                  if x["photo_id"] and x["est_360"] != "True" and x["photo_id"] != c["photo_id"]}
+        for u, r in autres.items():
+            o = base_plate(u, cadre(r))
+            Hm, _ = hp.homographie(ref, o, kpa=kref)
+            if Hm is None:
+                stats["alignements_rejetes"] += 1
+                continue
+            acc += cv2.warpPerspective(o, Hm, (W, H), borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+            nb += 1
+        stats[f"images_flou_{nb}"] += 1
+        nbs[cle] = (nb, stats["alignements_rejetes"] - rej0)
+        im = (acc / nb).astype(np.uint8)
+        Image.fromarray(im).save(f)
+        imgs.append(im)
+        if k % 25 == 0:
+            print(f"\r  flou {k}/{n}", end="", flush=True)
+    print()
+    fnb.write_text(json.dumps(nbs), encoding="utf-8")
+    # stabilisation (comme hyperlapse_plates) : similitudes cumulées, lissées sur 15 images, remise à zéro
+    # aux changements de séquence et aux échecs d'alignement ; images identiques (arrêt) : mouvement nul
+    T = np.zeros((n, 4))
+    ok = np.zeros(n, bool)
+    for k in range(1, n):
+        if plan[k * NSOUS + 1]["photo_id"] == plan[(k - 1) * NSOUS + 1]["photo_id"] and np.array_equal(imgs[k], imgs[k - 1]):
+            s_ = np.zeros(4)
+        else:
+            s_ = hp.similitude(imgs[k - 1], imgs[k]) if seq_c[k] == seq_c[k - 1] else None
+        if s_ is not None and abs(s_[0]) < 0.25 * W and abs(s_[1]) < 0.25 * H and abs(s_[2]) < 0.15 and abs(s_[3]) < 0.4:
+            T[k] = T[k - 1] + s_
+            ok[k] = True
+    seg = np.cumsum(~np.r_[True, ok[1:]])
+    corr = np.zeros_like(T)
+    for sgi in np.unique(seg):
+        idx = np.flatnonzero(seg == sgi)
+        for j in range(4):
+            sm = np.convolve(np.pad(T[idx, j], LISSAGE // 2, mode="edge"), np.ones(LISSAGE) / LISSAGE, mode="valid")
+            corr[idx, j] = sm - T[idx, j]
+    zoom = 1 / (1 - RECADRAGE)
+    for k in range(n):
+        dx, dy, da, ds = corr[k]
+        dx = float(np.clip(dx, -RECADRAGE / 2 * W, RECADRAGE / 2 * W))
+        dy = float(np.clip(dy, -RECADRAGE / 2 * H, RECADRAGE / 2 * H))
+        da = float(np.clip(da, -math.radians(1.0), math.radians(1.0)))
+        ds = float(np.clip(ds, -0.03, 0.03))
+        corr[k] = (dx, dy, da, ds)
+        M = cv2.getRotationMatrix2D((W / 2, H / 2), math.degrees(da), math.exp(ds) * zoom)
+        M[:, 2] += [dx, dy]
+        out = cv2.warpAffine(imgs[k], M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        Image.fromarray(out).save(ICI / f"brutes_{NOM}" / f"{k:04d}.png")
+    photo = np.array([bool(plan[k * NSOUS + 1]["photo_id"]) for k in range(n)])
+    tp = photo[1:] & photo[:-1]                           # transitions entre deux images avec photo
+    stats.update(transitions_entre_photos=int(tp.sum()), transitions_stabilisees_entre_photos=int((ok[1:] & tp).sum()),
+                 transitions_meme_photo=int(sum(plan[k * NSOUS + 1]["photo_id"] == plan[(k - 1) * NSOUS + 1]["photo_id"]
+                                                for k in range(1, n) if photo[k])),
+                 segments_stabilisation=int(seg.max()),
+                 correction_max_px=float(np.abs(corr[:, :2]).max()), correction_max_deg=float(np.degrees(np.abs(corr[:, 2]).max())),
+                 corrections_bornees="dx 5 % W, dy 5 % H, 1°, 3 %")
+    (ICI / f"stabilisation_{NOM}_{n}.json").write_text(json.dumps(stats, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(json.dumps(stats, ensure_ascii=False))
+    return stats
+
+
+# ------------------------------------------------------------------ carton de fin
+def nom_licence(c):
+    return LIC.get(c, c)
+
+
+def carton(fond, plan):
+    """Image du carton de fin : fond = dernière image de route assombrie et floutée."""
+    im = Image.fromarray(fond).filter(ImageFilter.GaussianBlur(12))
+    im = Image.blend(im, Image.new("RGB", im.size, (10, 12, 16)), 0.78)
+    dr = ImageDraw.Draw(im)
+    fT, fS, fXS = ImageFont.truetype(hl.FONTB, 34), ImageFont.truetype(hl.FONT, 20), ImageFont.truetype(hl.FONT, 17)
+    blanc, clair, gris = (255, 255, 255), (225, 228, 234), (175, 180, 190)
+    dr.text((W / 2, 62), "Sources des images", font=fT, fill=blanc, anchor="mm")
+    dr.text((W / 2, 108), "Photos de rue libres de Panoramax (panoramax.fr), retouchées : recadrage, stabilisation,", font=fS,
+            fill=clair, anchor="mm")
+    dr.text((W / 2, 136), "flou de mouvement par moyenne de photos voisines, couleurs harmonisées.", font=fS, fill=clair, anchor="mm")
+    par = Counter()
+    ans, lics = {}, {}
+    for r in (r for r in plan if r["photo_id"]):
+        par[r["auteur"]] += 1
+        ans.setdefault(r["auteur"], set()).add(r["date"][:4])
+        lics.setdefault(r["auteur"], set()).add(nom_licence(r["licence"]))
+    lignes = [f"{a} ({', '.join(sorted(ans[a]))}) : {', '.join(sorted(lics[a]))}" for a, _ in par.most_common()]
+    y = 184
+    dr.text((W / 2, y), "Auteurs des photos sur Panoramax, année de prise de vue et licence", font=fXS, fill=gris, anchor="mm")
+    y += 34
+    col = 2 if len(lignes) > 9 else 1
+    nlig = math.ceil(len(lignes) / col)
+    for i, t_ in enumerate(lignes):
+        cx = W / 2 if col == 1 else (W / 4 + 40 if i < nlig else 3 * W / 4 - 40)
+        dr.text((cx, y + (i % nlig) * 30), t_, font=fS, fill=blanc, anchor="mm")
+    y += nlig * 30 + 24
+    if any(r["licence"] == "etalab-2.0" for r in plan):
+        dr.text((W / 2, y), "Photos 360° du Grand Lyon (Métropole de Lyon) : Licence Ouverte 2.0 (Etalab)", font=fS, fill=blanc, anchor="mm")
+        y += 36
+    dr.text((W / 2, y + 6), "Vidéo diffusée sous licence CC BY-SA 4.0", font=fS, fill=blanc, anchor="mm")
+    dr.text((W / 2, H - 78), "Mesures : trajet du 4/12/2026, heure réelle du téléphone Huawei.", font=fXS, fill=gris, anchor="mm")
+    dr.text((W / 2, H - 54), "Bruit : LAeq moyen des 4 micros de la cellule ; vibrations : a_v ISO 2631-1 ; vitesse : GPS ; moyennes sur 10 s.",
+            font=fXS, fill=gris, anchor="mm")
+    return np.asarray(im)
+
+
+# ------------------------------------------------------------------ rendu
+def fmt(x, d, unite=""):
+    return "—" if not np.isfinite(x) else f"{x:.{d}f}" + (f" {unite}" if unite else "")
+
+
+def carte_trajet(D, h0, h1):
+    """Positions de la mini-carte, lues dans le trajet par seconde : secondes de [h0, h1] avec position ;
+    pendant l'arrêt avant départ, position figée à la médiane des positions de l'arrêt (comme le plan)."""
+    TR = D["TR"]
+    m = (TR["t"] >= h0 - 1) & (TR["t"] <= h1 + 1) & np.isfinite(TR["lat"])
+    lat, lon, t = TR["lat"][m].copy(), TR["lon"][m].copy(), TR["t"][m]
+    ar = TR["arret"][m] == 1
+    if ar.any():
+        lat[ar], lon[ar] = np.median(lat[ar]), np.median(lon[ar])
+    x, y = vr.xy(lat, lon, D["lat0"], D["lon0"])
+    return t, x, y
+
+
+def etape_rendu(n_images=None, nom=None, apercus=(0, 100, 200, 350, 500, 699)):
+    import imageio_ffmpeg
+    D = donnees()
+    pj = json.loads((ICI / f"plan_{NOM}.json").read_text(encoding="utf-8"))
+    plan = hl.lire_csv(ICI / hl.PLAN)
+    n = n_images or N_ROUTE
+    complet = n >= N_ROUTE
+    pas = pj["pas_reel_s"]
+    tc = D["h0"] + (np.arange(N_ROUTE) + 0.5) * pas
+    TR = D["TR"]
+    v10, l10, a10 = valeurs_10s(TR, tc).T
+    amax = max(0.5, math.ceil(float(np.nanmax(a10)) * 1.1 * 2) / 2)
+    t_fr = float(TR["t"][TR["freinage"] == 1][0])
+    tm, xm_, ym_ = carte_trajet(D, D["h0"], D["h1"])
+    xq, yq = np.interp(tc, tm, xm_), np.interp(tc, tm, ym_)
+    x_fr, y_fr = float(np.interp(t_fr, tm, xm_)), float(np.interp(t_fr, tm, ym_))
+    bru = [np.asarray(Image.open(ICI / f"brutes_{NOM}" / f"{k:04d}.png").convert("RGB")) for k in range(n)]
+    vide = np.array([not plan[k * NSOUS + 1]["photo_id"] for k in range(n)])
+    sl = [hl.stats_lab(b) for b in bru]
+    hL = np.stack([s_[0] for s_ in sl])
+    mab = np.stack([s_[1] for s_ in sl])
+    hL[vide], mab[vide] = 0, 0                            # images sans photo exclues de la référence
+    R_ = int(3 * hl.SIGMA_REF)
+    wk = np.exp(-0.5 * (np.arange(-R_, R_ + 1) / hl.SIGMA_REF) ** 2)
+    lum_av, lum_ap = [], []
+    fT, fB, fM = ImageFont.truetype(hl.FONTB, 30), ImageFont.truetype(hl.FONTB, 34), ImageFont.truetype(hl.FONTB, 24)
+    fS, fXS = ImageFont.truetype(hl.FONT, 16), ImageFont.truetype(hl.FONT, 14)
+    facteur = round(pj["facteur"])
+    sortie = ICI / (nom or (MP4 if complet else MP4.replace(".mp4", f"_{n}images.mp4")))
+    proc = subprocess.Popen([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                             "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "slow", "-crf", "18",
+                             "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", str(sortie)], stdin=subprocess.PIPE)
+    MX, MY, MW, MH = W - 20 - 250, 20, 250, 190
+    ech = min((MW - 30) / np.ptp(xm_), (MH - 40) / np.ptp(ym_))
+    cxm, cym = (xm_.min() + xm_.max()) / 2, (ym_.min() + ym_.max()) / 2
+    carte = lambda X, Y: (MX + MW / 2 + (X - cxm) * ech, MY + MH / 2 + 8 - (Y - cym) * ech)  # noqa: E731
+    trace_carte = [carte(a_, b_) for a_, b_ in zip(xm_, ym_)]
+    ORANGE = (232, 160, 60)
+    PX0, PX1 = 20, 400                                    # panneau des mesures
+    journal = []
+    derniere = None
+    for k in range(n):
+        a = bru[k]
+        lo, hi = max(0, k - R_), min(n, k + R_ + 1)
+        w_ = wk[lo - k + R_:hi - k + R_] * ~vide[lo:hi]
+        if vide[k]:
+            b = a
+        else:
+            b = hl.harmoniser(a, np.tensordot(w_, hL[lo:hi], axes=1), np.tensordot(w_, mab[lo:hi], axes=1) / w_.sum())
+            lum_av.append(float(a.mean()))
+            lum_ap.append(float(b.mean()))
+            derniere = b
+        im = Image.fromarray(b)
+        dr = ImageDraw.Draw(im, "RGBA")
+        if vide[k]:
+            arret = D["t_arret"][0] <= tc[k] <= D["t_arret"][1]
+            dr.text((W / 2 + 60, H / 2 + 20), "Arrêt" if arret else "Départ", font=fB, fill=(235, 238, 242), anchor="mm")
+            dr.text((W / 2 + 60, H / 2 + 66), "pas de photo plate libre de ce tronçon sur Panoramax", font=fS,
+                    fill=(190, 195, 205), anchor="mm")
+        dr.rounded_rectangle((PX0, 20, PX1, 330), 14, fill=(12, 15, 20, 170))
+        x0 = PX0 + 16
+        x1 = PX1 - 16
+        t_heure = vr.hms(tc[k])
+        dr.text((x0, 28), t_heure, font=fT, fill=(255, 255, 255))
+        dr.text((x0, 66), "heure réelle (téléphone Huawei)", font=fXS, fill=(175, 180, 190))
+        dr.rounded_rectangle((x1 - 98, 34, x1, 66), 8, fill=(80, 160, 255, 230))
+        dr.text((x1 - 49, 50), f"× {facteur}", font=fM, fill=(255, 255, 255), anchor="mm")
+        dr.text((x1 - 49, 72), "accéléré", font=fXS, fill=(175, 180, 190), anchor="ma")
+        t_v = fmt(v10[k], 0, "km/h")
+        dr.text((x0, 94), t_v, font=fB, fill=(255, 255, 255))
+        dr.text((x1, 112), "vitesse GPS, 10 s", font=fXS, fill=(175, 180, 190), anchor="ra")
+        dr.text((x0, 148), "Bruit dans la cellule, moyenne des 4 micros", font=fS, fill=(230, 232, 236))
+        L = l10[k]
+        t_l = fmt(L, 1, "dB(A)")
+        dr.text((x0, 172), t_l, font=fM, fill=(255, 255, 255))
+        dr.text((x1, 180), "LAeq sur 10 s", font=fXS, fill=(175, 180, 190), anchor="ra")
+        x0b, x1b, yb = x0, x1, 214
+        for xx in range(x0b, x1b):
+            dr.line((xx, yb, xx, yb + 10), fill=hl.couleur_db(50 + 40 * (xx - x0b) / (x1b - x0b)) + (255,))
+        if np.isfinite(L):
+            xm = x0b + (min(max(L, 50), 90) - 50) / 40 * (x1b - x0b)
+            dr.polygon([(xm, yb - 1), (xm - 7, yb - 10), (xm + 7, yb - 10)], fill=(255, 255, 255))
+        for v_ in (50, 60, 70, 80, 90):
+            dr.text((x0b + (v_ - 50) / 40 * (x1b - x0b), yb + 12), f"{v_} dB(A)" if v_ == 90 else str(v_), font=fXS,
+                    fill=(175, 180, 190), anchor="ra" if v_ == 90 else "ma")
+        A = a10[k]
+        t_a = fmt(A, 2, "m/s²")
+        dr.text((x0, 250), "Vibrations a_v", font=fS, fill=(230, 232, 236))
+        dr.text((x0, 270), "ISO 2631-1, sur 10 s", font=fXS, fill=(175, 180, 190))
+        dr.text((x1, 252), t_a, font=fM, fill=(255, 255, 255), anchor="ra")
+        x0b, x1b, yb = x0, x1, 296
+        dr.rectangle((x0b, yb, x1b, yb + 12), fill=(255, 255, 255, 45))
+        if np.isfinite(A):
+            dr.rectangle((x0b, yb, x0b + (x1b - x0b) * min(A, amax) / amax, yb + 12), fill=ORANGE + (255,))
+        for v_ in np.arange(0, amax + 1e-9, 0.5):
+            dr.text((x0b + (x1b - x0b) * v_ / amax, yb + 14), (f"{v_:g} m/s²" if v_ >= amax - 1e-9 else f"{v_:g}"), font=fXS,
+                    fill=(175, 180, 190), anchor="ra" if v_ >= amax - 1e-9 else "ma")
+        repere = abs(tc[k] - t_fr) <= 25.0
+        if repere:                                      # repère discret du plus fort freinage, sous le panneau
+            dr.rounded_rectangle((PX0, 338, PX0 + 196, 366), 8, fill=(12, 15, 20, 170))
+            dr.ellipse((PX0 + 12, 347, PX0 + 22, 357), fill=ORANGE + (255,))
+            dr.text((PX0 + 30, 352), "plus fort freinage", font=fS, fill=(240, 220, 190), anchor="lm")
+        dr.rounded_rectangle((MX - 8, MY - 8, MX + MW + 8, MY + MH + 8), 12, fill=(12, 15, 20, 170))
+        dr.line(trace_carte, fill=(150, 156, 166, 255), width=3)
+        if k > 0:
+            dr.line([carte(a_, b_) for a_, b_ in zip(xq[:k + 1], yq[:k + 1])], fill=(80, 160, 255, 255), width=4)
+        fx, fy = carte(x_fr, y_fr)
+        dr.ellipse((fx - 4, fy - 4, fx + 4, fy + 4), fill=ORANGE + (255,))
+        pxp, pyp = carte(xq[k], yq[k])
+        dr.ellipse((pxp - 6, pyp - 6, pxp + 6, pyp + 6), fill=(255, 255, 255), outline=(20, 20, 20), width=2)
+        dr.text((MX + 2, MY - 2), "trajet du 4/12", font=fXS, fill=(230, 232, 236))
+        e_km = 5000 * ech
+        dr.line((MX + 4, MY + MH - 6, MX + 4 + e_km, MY + MH - 6), fill=(230, 232, 236), width=2)
+        dr.text((MX + 8 + e_km, MY + MH - 15), "5 km", font=fXS, fill=(230, 232, 236))
+        dr.ellipse((MX + MW - 104, MY + MH - 14, MX + MW - 96, MY + MH - 6), fill=ORANGE + (255,))
+        dr.text((MX + MW - 90, MY + MH - 10), "freinage", font=fXS, fill=(230, 232, 236), anchor="lm")
+        proc.stdin.write(im.tobytes())
+        journal.append(dict(image=k, t_huawei_epoch_s=f"{tc[k]:.3f}", heure_affichee=t_heure, vitesse_affichee=t_v, bruit_affiche=t_l,
+                            vibrations_affichees=t_a, vitesse_kmh=f"{v10[k]:.4f}", LAeq_dBA=f"{L:.4f}", a_v_ms2=f"{A:.5f}",
+                            repere_freinage=int(repere), sans_photo=int(vide[k])))
+        if k in apercus:
+            im.save(ICI / f"apercu_{NOM}_{k:03d}.png")
+    fin = carton(derniere, plan[:N_ROUTE * NSOUS])
+    Image.fromarray(fin).save(ICI / f"carton_fin_{NOM}.png")
+    if complet:
+        for j in range(N_CARTON):
+            al = min(1.0, (j + 1) / 8)                       # fondu de 8 images vers le carton
+            proc.stdin.write((al * fin + (1 - al) * derniere).astype(np.uint8).tobytes())
+    proc.stdin.close()
+    proc.wait()
+    with open(ICI / f"incrustations_{NOM}.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, list(journal[0]), delimiter=";")
+        w.writeheader()
+        w.writerows(journal)
+    dl_av, dl_ap = np.abs(np.diff(lum_av)), np.abs(np.diff(lum_ap))
+    q = dict(images=n, images_carton=N_CARTON if complet else 0, duree_s=(n + (N_CARTON if complet else 0)) / FPS,
+             facteur=pj["facteur"], facteur_affiche=facteur, debut=vr.hms(D["h0"], True), fin=vr.hms(D["h1"], True),
+             freinage=vr.hms(t_fr, True), variation_luminosite_moyenne_avant=float(dl_av.mean()),
+             variation_luminosite_moyenne_apres=float(dl_ap.mean()),
+             variation_luminosite_p95_apres=float(np.percentile(dl_ap, 95)),
+             variation_luminosite_max_avant=float(dl_av.max()), variation_luminosite_max_apres=float(dl_ap.max()),
+             echelle_vibrations_max=amax, note="luminosité = moyenne des niveaux RVB (0-255) de l'image avant affichage")
+    q["plan"] = mesures_plan(plan, n)
+    st_f = ICI / f"stabilisation_{NOM}_{n}.json"
+    if st_f.exists():
+        q["stabilisation"] = json.loads(st_f.read_text(encoding="utf-8"))
+    (ICI / f"qualite_{NOM}_{n}.json").write_text(json.dumps(q, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(json.dumps({k: v for k, v in q.items() if k != "plan"}, ensure_ascii=False))
+    print(f"  {sortie} ({sortie.stat().st_size / 1e6:.1f} Mo)")
+    return sortie
+
+
+# ------------------------------------------------------------------ crédits
+CREDITS = Path(__file__).resolve().parent / "credits_photos.csv"
+
+
+def etape_credits():
+    """photos_utilisees.csv (video_finale/, hors dépôt : une ligne par photo, positions comprises) et
+    credits_photos.csv (outils/video/, versionné : une ligne par auteur, date et licence, SANS identifiant ni position)."""
+    plan = [r for r in hl.lire_csv(ICI / hl.PLAN) if r["photo_id"]]
+    info = {p["id"]: p for p in hl.lire_csv(ICI / "photos_route_30s.csv")}
+    par = {}
+    for r in plan:
+        d = par.setdefault(r["photo_id"], dict(r=r, images=set(), sous_vues=0))
+        d["images"].add(int(r["image"]))
+        d["sous_vues"] += 1
+    cols = ["photo_id", "auteur", "date", "licence", "licence_url", "instance", "instance_url", "sequence", "est_360", "azimut",
+            "lat", "lon", "url_api", "premiere_image", "derniere_image", "sous_vues"]
+    with open(ICI / "photos_utilisees.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, delimiter=";")
+        w.writerow(cols)
+        for u, d in par.items():
+            r, p = d["r"], info[u]
+            w.writerow([u, r["auteur"], r["date"], r["licence"], p["licence_url"], r["instance"], p["instance_url"], r["collection"],
+                        r["est_360"], r["azimut"], p["lat"], p["lon"],
+                        f"https://api.panoramax.xyz/api/collections/{r['collection']}/items/{u}",
+                        min(d["images"]), max(d["images"]), d["sous_vues"]])
+    agr = {}
+    for u, d in par.items():
+        r, p = d["r"], info[u]
+        k = (r["auteur"], r["date"], r["licence"], p["licence_url"], p["instance_url"])
+        a = agr.setdefault(k, dict(photos=0, sous_vues=0, images=set()))
+        a["photos"] += 1
+        a["sous_vues"] += d["sous_vues"]
+        a["images"] |= d["images"]
+    with open(CREDITS, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f, delimiter=",")
+        w.writerow(["auteur", "date_prise_de_vue", "licence", "licence_url", "source", "photos", "sous_vues", "images_video"])
+        for k, a in sorted(agr.items(), key=lambda kv: -kv[1]["sous_vues"]):
+            w.writerow([k[0], k[1], nom_licence(k[2]), k[3], f"Panoramax ({k[4]})", a["photos"], a["sous_vues"], len(a["images"])])
+    sys.path.insert(0, str(chemins.DEPOUILLEMENT))
+    import figures_these as ft
+    lat = np.array([float(p["lat"]) for p in info.values()])
+    lon = np.array([float(p["lon"]) for p in info.values()])
+    pb = ft.controle_positions([CREDITS], lat, lon)
+    if pb:
+        raise SystemExit("credits_photos.csv contient des positions :\n  " + "\n  ".join(pb))
+    print(f"  {len(par)} photos, {len(agr)} lignes de crédits ({CREDITS.name}, contrôle des positions : aucune)")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--etapes", default="plan,images,brutes,rendu,credits")
+    ap.add_argument("--n-images", type=int, default=None)
+    a = ap.parse_args()
+    et = a.etapes.split(",")
+    if "plan" in et:
+        etape_plan()
+    if "images" in et:
+        etape_images(a.n_images)
+    if "brutes" in et:
+        etape_brutes(a.n_images)
+    if "rendu" in et:
+        etape_rendu(a.n_images)
+    if "credits" in et:
+        etape_credits()
+
+
+if __name__ == "__main__":
+    main()
