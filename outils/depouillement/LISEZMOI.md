@@ -40,12 +40,12 @@ sont triés sur leur nom de fichier seul : l'ordre est le même dans les deux ra
 |---|---|---|
 | 0. Vérification | `python outils/depouillement/verification.py` | 37 contrôles sur signaux de synthèse (sinus 1 kHz et 100 Hz, bruit rose, silence, découpage en blocs, ISO 2631-1, pauses, corrélation) |
 | 0 bis. Comparaison à l'analyseur | `python outils/depouillement/comparer_dsp_js.py Data/2026-11-26_ambulance/audio/103711.WAV 60` | écart Python / `dsp.js` sur 60 s du vrai fichier (attendu < 0,1 dB ; obtenu < 0,001 dB) |
-| 1. Rôles | copier `roles_exemple.json` en `analyse/roles.json` et le remplir d'après la fiche | voies intérieure et extérieure, téléphones, axes verticaux, transmissibilité |
-| 2. Dépouillement | `python outils/depouillement/depouillement.py --donnees Data/2026-11-26_ambulance --sortie analyse --config analyse/roles.json` | `resultats.json`, `niveaux_par_seconde.csv`, `tiers_octave_global.csv`, `synthese.md`, figures, extraits de 30 s |
+| 1. Rôles | fichiers versionnés dans `outils/depouillement/roles/` : `2026-11-26.json` (fiche test 2, ambulance + couveuse), `2026-12-04_provisoire.json` (configuration non renseignée, seul l'axe vertical du Huawei est connu). Pour une nouvelle campagne, copier `roles_exemple.json` en `roles/<campagne>.json` et le remplir d'après la fiche | voies intérieure et extérieure, téléphones, axes verticaux, transmissibilité |
+| 2. Dépouillement | `python outils/depouillement/depouillement.py --donnees Data/2026-11-26_ambulance --sortie analyse --config outils/depouillement/roles/2026-11-26.json` | `resultats.json`, `niveaux_par_seconde.csv`, `tiers_octave_global.csv`, `synthese.md`, figures, extraits de 30 s |
 | 3. Bande fine | `python outils/depouillement/bande_fine.py Data/2026-11-26_ambulance/audio/103711.WAV analyse/bande_fine.npz 1,2 2000` | DSP par seconde 0-2 kHz (raies, tonalités) |
-| 4. Qualité | `python outils/depouillement/qualite.py --donnees Data/2026-11-26_ambulance --analyse analyse --sortie analyse/rapport --config analyse/roles.json` | `qualite.json`, figures `py_*` (style de l'analyseur), extraits tonaux |
-| 5. Figures de l'analyseur | `node outils/depouillement/figures_analyseur.js Data/2026-11-26_ambulance analyse/rapport/figures analyse/roles.json` | figures `analyseur_*` exportées par `index.html` lui-même (Playwright) |
-| 6. Rapport | `python outils/depouillement/rediger_rapport.py --donnees Data/2026-11-26_ambulance --analyse analyse --config analyse/roles.json` | `analyse/rapport/rapport.md` et `rapport.html` (autonome, figures intégrées) |
+| 4. Qualité | `python outils/depouillement/qualite.py --donnees Data/2026-11-26_ambulance --analyse analyse --sortie analyse/rapport --config outils/depouillement/roles/2026-11-26.json` | `qualite.json`, figures `py_*` (style de l'analyseur), extraits tonaux |
+| 5. Figures de l'analyseur | `node outils/depouillement/figures_analyseur.js Data/2026-11-26_ambulance analyse/rapport/figures outils/depouillement/roles/2026-11-26.json` | figures `analyseur_*` exportées par `index.html` lui-même (Playwright) |
+| 6. Rapport | `python outils/depouillement/rediger_rapport.py --donnees Data/2026-11-26_ambulance --analyse analyse --config outils/depouillement/roles/2026-11-26.json` | `analyse/rapport/rapport.md` et `rapport.html` (autonome, figures intégrées) |
 
 ## Conventions (identiques à l'analyseur)
 

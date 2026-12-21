@@ -1,0 +1,33 @@
+{
+ "_source": "Fiche test 2 (Ambulance + couveuse), modele de fiche ; TXT 103711 : voie N = micro N+1 ; telephone rose = Huawei (indication de l'utilisateur), donc rouge = Redmi.",
+ "voies": {
+  "0": "micro 1, dans la couveuse, sur le matelas à gel, à hauteur de la tête",
+  "1": "micro 2, hors couveuse, même hauteur que le micro 1",
+  "2": "micro 3, milieu de la cabine, au sol",
+  "3": "micro 4, côté opposé au patient, au sol"
+ },
+ "micro_interieur": 0,
+ "micro_exterieur": 1,
+ "telephones": {
+  "22011119UY": {
+   "role": "rouge : dans la couveuse, hors matelas, à hauteur de la tête",
+   "axe_vertical": "z"
+  },
+  "EML-L29": {
+   "role": "rose : dans la couveuse, sur le matelas à gel, à hauteur de la tête",
+   "axe_vertical": "z"
+  }
+ },
+ "transmissibilite": {
+  "entree": "22011119UY",
+  "sortie": "EML-L29",
+  "libelle": "couveuse sans matelas → matelas à gel"
+ },
+ "configuration": "Ambulance SMUR + couveuse, sans patient a bord ; presence d'un mannequin inconnue",
+ "deroule": "inconnu (pas de fiche remplie) : evenements deduits des signaux",
+ "accel_ordre": [
+  "22011119UY",
+  "EML-L29"
+ ],
+ "_accel_ordre": "ordre alphabetique des ZIP dans Data (2022-... = Redmi, 2026-... = Huawei), utilise par figures_analyseur.js"
+}

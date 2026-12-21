@@ -1,0 +1,9 @@
+{
+ "_source": "4/12/2026 : configuration non renseignee par l'utilisateur (crochets du modele laisses vides) ; seul l'axe vertical z du Huawei est indique.",
+ "voies": {},
+ "telephones": {
+  "EML-L29": {"role": "position non renseignée", "axe_vertical": "z"}
+ },
+ "configuration": "non renseignee (brancard, couveuse, mannequin inconnus)",
+ "deroule": "non renseigne"
+}
