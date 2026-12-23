@@ -204,6 +204,29 @@ Les étapes de `hyperlapse_30s.py` se lancent aussi une à une : `--etapes plan,
 Dépendances de `analyse/.venv` : numpy, scipy, matplotlib, soundfile, Pillow, `opencv-python-headless`, `imageio-ffmpeg`.
 Polices : Segoe UI (Windows).
 
+## Régénérer la v5 après archivage
+
+Le 23/12/2026, les photos, les tuiles, les caches de l'API, les images calculées et les versions 1 à 4 ont été déplacés du PC vers le disque dur externe, dans `D:\These_AC_archive\2026-12-23\`.
+Ce dossier garde l'arborescence d'origine ; `MANIFEST.txt` y donne le chemin d'origine, la taille et le SHA-256 de chaque fichier.
+
+**Avant de lancer la commande unique**, recopier `video_finale` et `video_test` à leur emplacement d'origine (7,6 Go environ). Dans PowerShell, depuis la racine du dépôt :
+
+```
+$src = "D:\These_AC_archive\2026-12-23\C\Users\marlo\These_AC_Audio_analyzer\analyse\2026-12-04"
+robocopy "$src\video_finale" "analyse\2026-12-04\video_finale" /E /XC /XN /XO
+robocopy "$src\video_test" "analyse\2026-12-04\video_test" /E /XC /XN /XO
+```
+
+- `/XC /XN /XO` : les fichiers déjà présents sur le PC ne sont pas remplacés.
+- Adapter la lettre `D:` si le disque en a reçu une autre.
+- robocopy renvoie un code de 0 à 7 quand la copie a réussi.
+
+Lancer ensuite `regenerer_video.py` comme ci-dessus.
+
+Sans cette recopie :
+- la commande unique retélécharge tout depuis Panoramax ; si des photos y ont été ajoutées ou retirées, la vidéo peut différer de la v5 ;
+- le contrôle (étape 4) échoue, car il relit des fichiers des versions 2, 3 et 4 que la commande unique ne produit pas.
+
 ## Dossiers de travail (hors dépôt, `chemins.py`)
 
 | Dossier | Contenu |
